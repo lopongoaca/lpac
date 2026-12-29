@@ -1,0 +1,74 @@
+# elepe console
+
+Terminal ligera para macOS, en Rust: sesiones en la barra lateral, que se agrupan y renombran, y varias consolas en pestañas por sesión.
+
+```sh
+./scripts/bundle.sh          # arma dist/elepe console.app
+cargo run --release          # o directo, sin empaquetar
+cargo test                   # incluye la app completa sin ventana, con shells reales
+```
+
+`bundle.sh` firma con el certificado *Developer ID Application* del llavero, para que macOS conserve los permisos entre versiones. `ELEPE_SIGN` permite elegir otro.
+
+## Uso
+
+- **Renombrar**: doble clic en una sesión, grupo o pestaña. Vacío vuelve al nombre automático.
+- **Agrupar**: clic derecho → *Mover a grupo*, o arrastrar sobre el grupo.
+- **Ordenar**: arrastrar sesiones y grupos, que se pueden mezclar en cualquier orden. La línea turquesa marca dónde cae; el borde de un grupo es "junto a" y su centro, "dentro".
+- **Fijar**: clic derecho → *Fijar arriba*, en sesiones, grupos y notas. Arrastrar junto a algo fijado también fija, y sacarlo de ahí lo suelta.
+- **Agentes de IA**: un arco que gira indica que un agente trabaja; un punto naranja, que espera tu respuesta. Con Claude Code y Codex se lee de lo que ellos informan; con opencode se deduce de su actividad.
+- **Notificaciones**: si un agente termina o te necesita en una pestaña que no estás viendo, avisa macOS; un clic abre esa pestaña. Solo funcionan desde la app empaquetada.
+- **Notas**: ⇧⌘N abre una sesión de notas. Cada pestaña es una nota dividida en bloques, y se guarda sola en `~/Library/Application Support/elepe-console/notas`. Al cerrar una nota con texto, su archivo pasa a `notas/cerradas`.
+- **Archivos**: ⇧⌘B muestra la carpeta de la consola activa. Doble clic abre el archivo en su propia ventana; ⌘S guarda y avisa si otro programa lo cambió mientras tanto.
+- **Enlaces**: ⌘ + clic. **Archivos**: arrastrarlos pega su ruta.
+- **Punto turquesa**: una consola que no estás viendo tocó la campana.
+- Con programas que capturan el ratón, Shift + arrastrar selecciona texto.
+
+| Atajo | Acción |
+| --- | --- |
+| ⌘N / ⌘O | Nueva sesión / abrir carpeta como sesión |
+| ⇧⌘N | Nueva sesión de notas |
+| ⌘T / ⌘W | Nueva consola o nota / cerrarla |
+| ⇧⌘W | Cerrar sesión |
+| ⌘1…9, ⌃Tab, ⌥⌘← → | Cambiar de consola |
+| ⌥⌘↑ ↓ | Cambiar de sesión |
+| ⌘R / ⇧⌘R | Renombrar consola / sesión |
+| ⇧⌘P | Buscar sesión o consola |
+| ⌘B / ⇧⌘B | Mostrar u ocultar sesiones / archivos |
+| ⌘+ ⌘- ⌘0 | Tamaño de letra |
+| ⌘K | Limpiar |
+| ⇧Enter | Salto de línea sin enviar (Claude Code) |
+
+En las notas, los atajos de bloques son los de Heynote:
+
+| Atajo | Acción |
+| --- | --- |
+| ⌘Enter / ⌥Enter | Bloque nuevo después / antes |
+| ⇧⌘Enter / ⌥⇧Enter | Bloque nuevo al final / al principio |
+| ⌥⌘Enter | Dividir el bloque en el cursor |
+| ⌘↑ ⌘↓ | Bloque anterior / siguiente |
+| ⌘A | Seleccionar el bloque |
+| Retroceso | En un bloque vacío, lo quita |
+
+## Cómo funciona
+
+- `terminal.rs`: PTY y emulación con `alacritty_terminal`, un hilo por consola.
+- `view.rs`, `glyphs.rs`: dibujo de la rejilla, teclado, ratón y selección.
+- `app.rs`: barra lateral, pestañas, atajos y diálogos (egui + OpenGL).
+- `files.rs`, `editor.rs`, `palette.rs`: explorador, ventanas de edición y buscador.
+- `agent.rs`: estado de los agentes de IA.
+- `notify.rs`: notificaciones de macOS.
+- `notes.rs`: notas por bloques.
+- `model.rs`: sesiones y grupos, guardados en `~/Library/Application Support/elepe-console/state.json`.
+
+Solo se dibuja cuando hay salida o entrada.
+
+## Restauración
+
+Al reabrir vuelven sesiones, grupos, nombres, carpetas y lo que estaba corriendo en cada consola (requiere zsh):
+
+- **Se relanzan solos** los programas interactivos y servidores de desarrollo: Claude Code (en la misma conversación), lazygit, vim, htop, `pnpm dev`, `npm start`… La lista está en `is_safe`, en `restore.rs`.
+- **Cualquier otro comando queda escrito** en el prompt para que decidas con Enter: así un deploy o un `git push` nunca se repite solo.
+- Los comandos que empiezan con un espacio no se anotan.
+
+Para saber qué corre, `hooks.zsh` añade dos funciones a zsh sin tocar tu configuración.

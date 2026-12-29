@@ -1,0 +1,2028 @@
+//! Ventana principal: barra lateral, pestañas y consola activa.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Event, Frame, Id as UiId, Key, Layout, Margin, Modal,
+    Panel, PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Stroke, TextEdit, Ui, UiBuilder,
+    ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
+};
+
+use crate::agent::Agent;
+use crate::editor::Editor;
+use crate::files::{self, Files};
+use crate::model::{Id, State, short_path};
+use crate::notify::{self, Message, Notifier};
+use crate::notes::{self, Note};
+use crate::restore::{self, Hooks, Running};
+use crate::palette::{Entry, Outcome, Palette};
+use crate::terminal::{Notice, Terminal};
+use crate::theme::{self, ACCENT, CHROME, HOVER, SELECTED, SURFACE, TEXT, TEXT_DIM, TEXT_MID};
+use crate::view::{self, View};
+
+const BAR: f32 = 34.0;
+const HEAD: f32 = 24.0;
+const ROW: f32 = 25.0;
+/// De una fila a la siguiente, con su separación.
+const ROW_STEP: f32 = ROW + 1.0;
+/// Altura del centro de los botones de ventana de macOS.
+const LIGHTS_Y: f32 = 16.0;
+const BUTTON: f32 = 22.0;
+/// Espacio de los botones de ventana de macOS.
+const LIGHTS: f32 = 78.0;
+
+struct Console {
+    terminal: Terminal,
+    view: View,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Item {
+    Session(Id),
+    Group(Id),
+    Tab(Id),
+}
+
+struct Rename {
+    item: Item,
+    text: String,
+    started: bool,
+}
+
+/// Dónde cae lo que se arrastra en la barra lateral.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spot {
+    /// Dentro de un grupo, al final.
+    Into(Id),
+    /// Antes o después de una sesión, en su mismo grupo.
+    Beside(Id, bool),
+    /// Antes o después de un grupo o sesión suelta, en el primer nivel.
+    Top(Id, bool),
+    End,
+}
+
+/// Cambios pedidos por la interfaz; se aplican al terminar de dibujar.
+enum Action {
+    Select(Id),
+    NewSession(Option<Id>),
+    NewNotes(Option<Id>),
+    OpenFolder,
+    AskCloseSession(Id),
+    NewTab,
+    SelectTab(usize),
+    AskCloseTab(Id),
+    MoveTab(Id, usize),
+    Drop(Item, Spot),
+    ToGroup(Id, Option<Id>),
+    ToNewGroup(Id),
+    ToggleGroup(Id),
+    RemoveGroup(Id),
+    TogglePin(Id),
+    Color(Id, usize),
+    Rename(Item),
+    ToggleSidebar,
+    ToggleFiles,
+    OpenFile(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Close {
+    Tab(Id),
+    Session(Id),
+    App,
+}
+
+pub struct App {
+    state: State,
+    path: PathBuf,
+    dirty: bool,
+    consoles: HashMap<Id, Console>,
+    failed: HashMap<Id, String>,
+    notes: HashMap<Id, Note>,
+    /// Pestañas que tocaron la campana sin que se hayan visto.
+    alerts: HashSet<Id>,
+    notices: (Sender<(Id, Notice)>, Receiver<(Id, Notice)>),
+    rename: Option<Rename>,
+    confirm: Option<Close>,
+    quitting: bool,
+    hooks: Hooks,
+    /// Consolas con programas por relanzar desde la última vez.
+    pending: Vec<Id>,
+    files: Files,
+    editors: Vec<(PathBuf, Arc<Mutex<Editor>>)>,
+    palette: Option<Palette>,
+    title: String,
+    notifier: Option<Notifier>,
+    /// Agentes que estaban trabajando, y cuándo dar por cierto que pararon.
+    working: HashMap<Id, Option<f64>>,
+    /// Pestañas con una notificación a la vista.
+    notified: HashSet<Id>,
+    #[cfg(test)]
+    sent: Vec<Message>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, mut state: State, path: PathBuf) -> Self {
+        theme::install(ctx);
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.all_styles_mut(|s| {
+            s.animation_time = 0.0;
+            s.interaction.selectable_labels = false;
+            s.visuals.panel_fill = CHROME;
+            s.visuals.window_fill = Color32::from_rgb(0x22, 0x23, 0x27);
+            s.visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x36, 0x38, 0x3e));
+            s.visuals.override_text_color = Some(TEXT);
+            s.visuals.selection.bg_fill = theme::SELECTION;
+            s.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+            for font in s.text_styles.values_mut() {
+                font.size = 12.0;
+            }
+        });
+        let mut hooks = Hooks::install(path.parent().unwrap_or(Path::new("."))).unwrap_or_else(|err| {
+            eprintln!("no se podrán restaurar programas: {err}");
+            Hooks::fallback()
+        });
+        let notices = channel();
+        let (clicks, repaint) = (notices.0.clone(), ctx.clone());
+        let notifier = Notifier::new(move |tab| {
+            let _ = clicks.send((tab, Notice::Open));
+            repaint.request_repaint();
+        });
+        hooks.quiet = notifier.as_ref().is_some_and(Notifier::allowed);
+        let auto = |run: &Running| restore::plan(run).is_some_and(|r| r.go);
+        let pending = state
+            .sessions
+            .iter()
+            .flat_map(|s| &s.tabs)
+            .filter(|t| t.run.as_ref().is_some_and(auto))
+            .map(|t| t.id)
+            .collect();
+        let fresh = state.sessions.is_empty();
+        if fresh {
+            state.add_session(dirs::home_dir().unwrap_or_else(|| "/".into()), None);
+        }
+        let mut app = Self {
+            state,
+            path,
+            dirty: fresh,
+            consoles: HashMap::new(),
+            failed: HashMap::new(),
+            notes: HashMap::new(),
+            alerts: HashSet::new(),
+            notices,
+            rename: None,
+            confirm: None,
+            quitting: false,
+            hooks,
+            pending,
+            files: Files::default(),
+            editors: Vec::new(),
+            palette: None,
+            title: String::new(),
+            notifier,
+            working: HashMap::new(),
+            notified: HashSet::new(),
+            #[cfg(test)]
+            sent: vec![],
+        };
+        app.load_notes();
+        app
+    }
+
+    /// Abre las notas que falten, y crea el archivo de las nuevas.
+    fn load_notes(&mut self) {
+        let dir = self.path.with_file_name("notas");
+        for tab in self.state.sessions.iter_mut().filter(|s| s.notes).flat_map(|s| &mut s.tabs) {
+            if self.notes.contains_key(&tab.id) || self.failed.contains_key(&tab.id) {
+                continue;
+            }
+            if tab.note.is_none() {
+                match notes::create(&dir) {
+                    Ok(name) => tab.note = Some(name),
+                    Err(err) => {
+                        self.failed.insert(tab.id, err.to_string());
+                    },
+                }
+                self.dirty = true;
+            }
+            if let Some(name) = &tab.note {
+                self.notes.insert(tab.id, Note::open(dir.join(name)));
+            }
+        }
+    }
+
+    /// Notas con texto entre estas pestañas.
+    fn written(&self, tabs: &[Id]) -> usize {
+        tabs.iter().filter(|t| self.notes.get(t).is_some_and(|n| !n.is_blank())).count()
+    }
+
+    fn current_tab(&self) -> Option<Id> {
+        let s = self.state.current()?;
+        s.tabs.get(s.active).map(|t| t.id)
+    }
+
+    fn session_tabs(&self, id: Id) -> Vec<Id> {
+        self.state.session(id).map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default()
+    }
+
+    fn busy(&self, tabs: &[Id]) -> usize {
+        tabs.iter().filter(|t| self.consoles.get(t).is_some_and(|c| c.terminal.is_busy())).count()
+    }
+
+    /// Lo más urgente que hace un agente en estas consolas.
+    fn agent(&self, tabs: &[Id]) -> Option<Agent> {
+        tabs.iter().filter_map(|t| self.consoles.get(t)?.terminal.agent()).max()
+    }
+
+    fn drain_notices(&mut self, ctx: &egui::Context) {
+        while let Ok((id, notice)) = self.notices.1.try_recv() {
+            match notice {
+                Notice::Title(title, agent) => {
+                    if let Some(c) = self.consoles.get_mut(&id) {
+                        c.terminal.set_title(title, agent);
+                    }
+                },
+                Notice::Bell => {
+                    let focused = ctx.input(|i| i.focused);
+                    if !focused || self.current_tab() != Some(id) {
+                        self.alerts.insert(id);
+                    }
+                    if !focused {
+                        let kind = egui::UserAttentionType::Informational;
+                        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(kind));
+                    }
+                },
+                Notice::Copy(text) => ctx.copy_text(text),
+                Notice::Open => self.open_tab(id, ctx),
+                Notice::Exit => {
+                    if self.consoles.contains_key(&id) {
+                        self.close_tab(id);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Trae la app al frente en una pestaña concreta.
+    fn open_tab(&mut self, id: Id, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        let found = self.state.sessions.iter_mut().find_map(|s| {
+            s.active = s.tabs.iter().position(|t| t.id == id)?;
+            Some(s.id)
+        });
+        // Pudo cerrarse mientras la notificación seguía a la vista.
+        let Some(session) = found else { return };
+        self.state.active = Some(session);
+        if let Some(group) = self.state.home(session)
+            && let Some(g) = self.state.groups.iter_mut().find(|g| g.id == group)
+        {
+            g.collapsed = false;
+        }
+        self.palette = None;
+        self.dirty = true;
+        ctx.request_repaint();
+    }
+
+    /// Avisa cuando un agente termina o pide algo en una pestaña que no se ve.
+    fn watch_agents(&mut self, ctx: &egui::Context) {
+        /// Entre un paso y otro el agente puede parecer libre un instante.
+        const SETTLE: f64 = 1.0;
+        let (time, focused) = ctx.input(|i| (i.time, i.focused));
+        let current = self.current_tab();
+        let mut stopped = vec![];
+        self.working.retain(|id, _| self.consoles.contains_key(id));
+        for (&id, console) in &self.consoles {
+            let agent = console.terminal.agent();
+            if agent == Some(Agent::Working) {
+                self.working.insert(id, None);
+            } else if let Some(due) = self.working.get_mut(&id) {
+                let due = *due.get_or_insert(time + SETTLE);
+                if time >= due {
+                    stopped.push((id, agent));
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((due - time).max(0.01)));
+                }
+            }
+        }
+        for (id, agent) in stopped {
+            self.working.remove(&id);
+            if !(focused && current == Some(id)) {
+                self.announce(id, agent == Some(Agent::Waiting));
+            }
+        }
+    }
+
+    fn announce(&mut self, id: Id, waiting: bool) {
+        // Si el programa ya no está, lo cerró la persona.
+        let Some(name) = self.consoles.get(&id).and_then(|c| c.terminal.agent_name()).map(str::to_owned) else {
+            return;
+        };
+        let Some(session) = self.state.sessions.iter().find(|s| s.tabs.iter().any(|t| t.id == id)) else { return };
+        let run = session.tabs.iter().find(|t| t.id == id).and_then(|t| t.run.as_ref());
+        let said = run.and_then(|r| r.claude.as_deref()).filter(|_| !waiting).and_then(restore::last_message);
+        let what = if waiting { "espera tu respuesta" } else { "terminó" };
+        let message = Message {
+            tab: id,
+            title: format!("{} · {name} {what}", session.title()),
+            subtitle: self.tab_label(id),
+            body: said.map(|s| notify::summary(&s)).unwrap_or_default(),
+            // En Claude el sonido ya lo pone `claude-notifier`.
+            sound: name != "Claude",
+        };
+        if !waiting {
+            self.alerts.insert(id);
+        }
+        if let Some(notifier) = &self.notifier {
+            notifier.send(&message);
+        }
+        self.notified.insert(id);
+        #[cfg(test)]
+        self.sent.push(message);
+    }
+
+    /// La pestaña ya se vio: sobran su punto y su notificación.
+    fn seen(&mut self, id: Id) {
+        self.alerts.remove(&id);
+        if self.notified.remove(&id)
+            && let Some(notifier) = &self.notifier
+        {
+            notifier.clear(id);
+        }
+    }
+
+    fn close_tab(&mut self, id: Id) {
+        self.consoles.remove(&id);
+        self.failed.remove(&id);
+        if let Some(note) = self.notes.remove(&id)
+            && let Err(err) = note.discard()
+        {
+            eprintln!("la nota cerrada queda en su carpeta: {err}");
+        }
+        self.seen(id);
+        self.state.remove_tab(id);
+        self.dirty = true;
+    }
+
+    fn close(&mut self, what: Close, ctx: &egui::Context) {
+        match what {
+            Close::Tab(id) => self.close_tab(id),
+            Close::Session(id) => {
+                for tab in self.session_tabs(id) {
+                    self.close_tab(tab);
+                }
+                self.state.remove_session(id);
+                self.dirty = true;
+            },
+            Close::App => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            },
+        }
+    }
+
+    /// Cierra directamente, o pregunta si hay programas corriendo.
+    fn ask_close(&mut self, what: Close, ctx: &egui::Context) {
+        let tabs = self.affected(what);
+        if self.busy(&tabs) + self.written(&tabs) + self.unsaved(what) > 0 {
+            self.confirm = Some(what);
+        } else {
+            self.close(what, ctx);
+        }
+    }
+
+    fn affected(&self, what: Close) -> Vec<Id> {
+        match what {
+            Close::Tab(id) => vec![id],
+            Close::Session(id) => self.session_tabs(id),
+            Close::App => self.consoles.keys().copied().collect(),
+        }
+    }
+
+    fn apply(&mut self, action: Action, ctx: &egui::Context) {
+        self.dirty = true;
+        match action {
+            Action::Select(id) => self.state.active = Some(id),
+            Action::NewSession(group) => {
+                self.state.add_session(dirs::home_dir().unwrap_or_else(|| "/".into()), group);
+            },
+            Action::NewNotes(group) => {
+                let id = self.state.add_session(dirs::home_dir().unwrap_or_else(|| "/".into()), group);
+                if let Some(s) = self.state.session_mut(id) {
+                    s.notes = true;
+                }
+                self.load_notes();
+            },
+            Action::OpenFolder => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.state.add_session(dir, None);
+                }
+            },
+            Action::AskCloseSession(id) => self.ask_close(Close::Session(id), ctx),
+            Action::NewTab => match self.state.active {
+                Some(id) => {
+                    self.state.add_tab(id);
+                    self.load_notes();
+                },
+                None => self.apply(Action::NewSession(None), ctx),
+            },
+            Action::SelectTab(i) => {
+                if let Some(s) = self.state.current_mut().filter(|s| i < s.tabs.len()) {
+                    s.active = i;
+                }
+            },
+            Action::AskCloseTab(id) => self.ask_close(Close::Tab(id), ctx),
+            Action::MoveTab(id, to) => {
+                if let Some(s) = self.state.current_mut()
+                    && let Some(from) = s.tabs.iter().position(|t| t.id == id)
+                {
+                    let active = s.tabs[s.active].id;
+                    let tab = s.tabs.remove(from);
+                    let to = if from < to { to - 1 } else { to };
+                    s.tabs.insert(to.min(s.tabs.len()), tab);
+                    s.active = s.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+                }
+            },
+            Action::Drop(Item::Session(id) | Item::Group(id), spot) => match spot {
+                Spot::Into(group) => self.state.move_to_group(id, Some(group)),
+                Spot::Beside(target, after) => self.state.move_next_to(id, target, after),
+                Spot::Top(target, after) => self.state.move_top(id, target, after),
+                Spot::End => self.state.move_to_end(id),
+            },
+            Action::Drop(Item::Tab(_), _) => {},
+            Action::ToGroup(id, group) => self.state.move_to_group(id, group),
+            Action::ToNewGroup(session) => {
+                let id = self.state.add_group("Grupo nuevo".into(), session);
+                self.start_rename(Item::Group(id));
+            },
+            Action::ToggleGroup(id) => {
+                if let Some(g) = self.state.groups.iter_mut().find(|g| g.id == id) {
+                    g.collapsed = !g.collapsed;
+                }
+            },
+            Action::RemoveGroup(id) => self.state.remove_group(id),
+            Action::TogglePin(id) => self.state.toggle_pin(id),
+            Action::Color(id, color) => {
+                if let Some(s) = self.state.session_mut(id) {
+                    s.color = color;
+                }
+            },
+            Action::Rename(item) => self.start_rename(item),
+            Action::ToggleSidebar => self.state.sidebar = !self.state.sidebar,
+            Action::ToggleFiles => {
+                self.state.files = !self.state.files;
+                self.files.refresh();
+            },
+            Action::OpenFile(path) => self.open_file(&path, ctx),
+        }
+    }
+
+    fn start_rename(&mut self, item: Item) {
+        let text = match item {
+            Item::Session(id) => self.state.session(id).map(|s| s.title()),
+            Item::Group(id) => self.state.groups.iter().find(|g| g.id == id).map(|g| g.name.clone()),
+            Item::Tab(id) => Some(self.tab_label(id)),
+        };
+        self.rename = text.map(|text| Rename { item, text, started: false });
+    }
+
+    /// Un nombre vacío vuelve al automático (los grupos conservan el suyo).
+    fn finish_rename(&mut self, rename: Rename) {
+        let name = Some(rename.text.trim().to_owned()).filter(|n| !n.is_empty());
+        match rename.item {
+            Item::Session(id) => {
+                if let Some(s) = self.state.session_mut(id) {
+                    s.name = name;
+                }
+            },
+            Item::Group(id) => {
+                if let (Some(g), Some(name)) = (self.state.groups.iter_mut().find(|g| g.id == id), name) {
+                    g.name = name;
+                }
+            },
+            Item::Tab(id) => {
+                if let Some(t) = self.state.sessions.iter_mut().flat_map(|s| &mut s.tabs).find(|t| t.id == id) {
+                    t.name = name;
+                }
+            },
+        }
+        self.dirty = true;
+    }
+
+    fn tab_label(&self, id: Id) -> String {
+        let tab = self.state.sessions.iter().flat_map(|s| &s.tabs).find(|t| t.id == id);
+        if let Some(name) = tab.and_then(|t| t.name.clone()) {
+            return name;
+        }
+        if let Some(note) = self.notes.get(&id) {
+            return note.title().unwrap_or("Nota").to_owned();
+        }
+        self.consoles.get(&id).map_or("consola", |c| c.terminal.label()).to_owned()
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let mut pressed = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                let Event::Key { key, pressed: true, modifiers: m, repeat, .. } = event else { return true };
+                let app = (m.command && is_shortcut(*key, m.shift, m.alt)) || (m.ctrl && *key == Key::Tab);
+                if app {
+                    pressed.push((*key, m.shift, m.alt, *repeat));
+                }
+                !app
+            });
+        });
+        for (key, shift, alt, repeat) in pressed {
+            let size = self.state.font_size;
+            match (key, shift, alt) {
+                (Key::Plus | Key::Equals, ..) => self.set_font_size(size + 1.0),
+                (Key::Minus, ..) => self.set_font_size(size - 1.0),
+                (Key::Num0, ..) => self.set_font_size(State::default().font_size),
+                (Key::ArrowUp, _, true) => self.step_session(-1, actions),
+                (Key::ArrowDown, _, true) => self.step_session(1, actions),
+                (Key::ArrowLeft, _, true) | (Key::Tab, true, _) => self.step_tab(-1, actions),
+                (Key::ArrowRight, _, true) | (Key::Tab, false, _) => self.step_tab(1, actions),
+                _ if repeat => {},
+                (Key::T, false, _) => actions.push(Action::NewTab),
+                (Key::N, false, _) => actions.push(Action::NewSession(None)),
+                (Key::N, true, _) => actions.push(Action::NewNotes(None)),
+                (Key::O, false, _) => actions.push(Action::OpenFolder),
+                (Key::B, false, _) => actions.push(Action::ToggleSidebar),
+                (Key::B, true, _) => actions.push(Action::ToggleFiles),
+                (Key::P, ..) => {
+                    self.palette = if self.palette.is_none() { Some(Palette::default()) } else { None };
+                },
+                (Key::W, true, _) => actions.extend(self.state.active.map(Action::AskCloseSession)),
+                (Key::W, false, _) => actions.extend(match self.current_tab() {
+                    Some(tab) => Some(Action::AskCloseTab(tab)),
+                    None => self.state.active.map(Action::AskCloseSession),
+                }),
+                (Key::R, true, _) => actions.extend(self.state.active.map(|s| Action::Rename(Item::Session(s)))),
+                (Key::R, false, _) => actions.extend(self.current_tab().map(|t| Action::Rename(Item::Tab(t)))),
+                (Key::K, false, _) => {
+                    if let Some(c) = self.current_tab().and_then(|t| self.consoles.get(&t)) {
+                        c.terminal.term.lock().grid_mut().clear_history();
+                        c.terminal.write("\x0c");
+                    }
+                },
+                (Key::Q, false, _) => self.ask_close(Close::App, ctx),
+                (Key::M, false, _) => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                (Key::H, false, _) => hide_app(),
+                (key, ..) => {
+                    if let Some(n) = digit(key) {
+                        actions.push(Action::SelectTab(n - 1));
+                    }
+                },
+            }
+        }
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        self.state.font_size = size.clamp(8.0, 32.0);
+        self.dirty = true;
+    }
+
+    fn step_session(&self, step: isize, actions: &mut Vec<Action>) {
+        let order = self.state.visual_order();
+        if let Some(i) = order.iter().position(|&s| Some(s) == self.state.active) {
+            let next = (i as isize + step).rem_euclid(order.len() as isize) as usize;
+            actions.push(Action::Select(order[next]));
+        }
+    }
+
+    fn step_tab(&self, step: isize, actions: &mut Vec<Action>) {
+        if let Some(s) = self.state.current().filter(|s| !s.tabs.is_empty()) {
+            let next = (s.active as isize + step).rem_euclid(s.tabs.len() as isize) as usize;
+            actions.push(Action::SelectTab(next));
+        }
+    }
+
+    // --- Archivos ---
+
+    fn unsaved(&self, what: Close) -> usize {
+        match what {
+            Close::App => self.editors.iter().filter(|(_, e)| e.lock().unwrap().dirty()).count(),
+            _ => 0,
+        }
+    }
+
+    fn open_file(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.editors.iter().any(|(p, _)| p == path) {
+            ctx.send_viewport_cmd_to(editor_id(path), ViewportCommand::Focus);
+            return;
+        }
+        match Editor::open(path) {
+            Ok(editor) => self.editors.push((path.to_path_buf(), Arc::new(Mutex::new(editor)))),
+            Err(_) => files::open_outside(path),
+        }
+    }
+
+    /// Cada editor es una ventana aparte que se dibuja por su cuenta.
+    fn editor_windows(&mut self, ctx: &egui::Context) {
+        self.editors.retain(|(_, e)| !e.lock().unwrap().closed);
+        let mut quit = false;
+        for (path, editor) in &self.editors {
+            let title = {
+                let mut e = editor.lock().unwrap();
+                quit |= std::mem::take(&mut e.quit);
+                e.title()
+            };
+            let builder = ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([760.0, 620.0])
+                .with_min_inner_size([360.0, 240.0]);
+            let editor = editor.clone();
+            let size = self.state.font_size;
+            ctx.show_viewport_deferred(editor_id(path), builder, move |ui, _| {
+                let mut e = editor.lock().unwrap();
+                let before = e.title();
+                e.draw(ui, size);
+                // La ventana principal cambia el título, cierra o sale.
+                if e.closed || e.quit || e.title() != before {
+                    ui.ctx().request_repaint_of(ViewportId::ROOT);
+                }
+            });
+        }
+        if quit {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+            self.ask_close(Close::App, ctx);
+        }
+    }
+
+    // --- Buscador ---
+
+    fn search(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(mut palette) = self.palette.take() else { return };
+        let mut entries = Vec::new();
+        for id in self.state.visual_order() {
+            let Some(s) = self.state.session(id) else { continue };
+            let color = theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1;
+            let cwd = if s.notes { "Notas".into() } else { short_path(s.tabs.get(s.active).map_or(&s.cwd, |t| &t.cwd)) };
+            let group = self.state.groups.iter().find(|g| Some(g.id) == s.group);
+            let detail = group.map_or(cwd.clone(), |g| format!("{} · {cwd}", g.name));
+            entries.push(Entry { session: id, tab: None, title: s.title(), detail, color });
+            for (i, tab) in s.tabs.iter().enumerate() {
+                let title = self.tab_label(tab.id);
+                entries.push(Entry { session: id, tab: Some(i), title, detail: s.title(), color });
+            }
+        }
+        match palette.show(ctx, &entries) {
+            Outcome::Open => self.palette = Some(palette),
+            Outcome::Close => ctx.request_repaint(),
+            Outcome::Pick(session, tab) => {
+                actions.push(Action::Select(session));
+                actions.extend(tab.map(Action::SelectTab));
+            },
+        }
+    }
+
+    // --- Barra lateral ---
+
+    fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), BAR), Sense::click_and_drag());
+        drag_window(ui, &response);
+        let toggle = Rect::from_center_size(pos2(bar.right() - 20.0, bar.top() + LIGHTS_Y), vec2(BUTTON, BUTTON));
+        if icon_button(ui, toggle, "sidebar", "Ocultar barra lateral (⌘B)", sidebar_icon) {
+            actions.push(Action::ToggleSidebar);
+        }
+
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD), Sense::hover());
+        let title = pos2(head.left() + 16.0, head.center().y);
+        ui.painter().text(title, Align2::LEFT_CENTER, "Sesiones", theme::ui(11.0), TEXT_DIM);
+        let plus = Rect::from_center_size(pos2(head.right() - 20.0, head.center().y), vec2(BUTTON, BUTTON));
+        if icon_button(ui, plus, "new-session", "Nueva sesión (⌘N)", plus_icon) {
+            actions.push(Action::NewSession(None));
+        }
+        let folder = plus.translate(vec2(-24.0, 0.0));
+        if icon_button(ui, folder, "open-folder", "Abrir carpeta como sesión (⌘O)", folder_icon) {
+            actions.push(Action::OpenFolder);
+        }
+        let note = folder.translate(vec2(-24.0, 0.0));
+        if icon_button(ui, note, "new-notes", "Nueva sesión de notas (⇧⌘N)", note_icon) {
+            actions.push(Action::NewNotes(None));
+        }
+
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = ROW_STEP - ROW;
+            let top = self.state.top();
+            for (i, &id) in top.iter().enumerate() {
+                if i > 0 && self.state.is_pinned(top[i - 1]) && !self.state.is_pinned(id) {
+                    // Separa lo fijado del resto.
+                    let (gap, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+                    let line = Stroke::new(1.0, SELECTED);
+                    ui.painter().hline(gap.shrink2(vec2(16.0, 0.0)).x_range(), gap.center().y, line);
+                }
+                let Some(group) = self.state.groups.iter().find(|g| g.id == id) else {
+                    self.session_row(ui, id, 0.0, actions);
+                    continue;
+                };
+                let collapsed = group.collapsed;
+                self.group_row(ui, id, actions);
+                if !collapsed {
+                    for member in self.state.members(id).collect::<Vec<_>>() {
+                        self.session_row(ui, member, 12.0, actions);
+                    }
+                }
+            }
+            // Zona vacía: soltar aquí lleva al final, fuera de cualquier grupo.
+            let size = vec2(ui.available_width(), ui.available_height().max(ROW * 2.0));
+            let (rect, rest) = ui.allocate_exact_size(size, Sense::click());
+            if let Some(item) = rest.dnd_release_payload::<Item>()
+                && !matches!(*item, Item::Tab(_))
+            {
+                actions.push(Action::Drop(*item, Spot::End));
+            }
+            if matches!(rest.dnd_hover_payload::<Item>().as_deref(), Some(Item::Session(_) | Item::Group(_))) {
+                let line = Stroke::new(2.0, ACCENT);
+                ui.painter().hline(rect.shrink2(vec2(10.0, 0.0)).x_range(), rect.top() + 1.0, line);
+            }
+            if rest.double_clicked() {
+                actions.push(Action::NewSession(None));
+            }
+        });
+    }
+
+    fn group_row(&mut self, ui: &mut Ui, id: Id, actions: &mut Vec<Action>) {
+        let Some(group) = self.state.groups.iter().find(|g| g.id == id).cloned() else { return };
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click_and_drag());
+        let row = rect.shrink2(vec2(8.0, 1.0));
+        if response.hovered() {
+            ui.painter().rect_filled(row, 6, HOVER);
+        }
+        chevron_icon(ui, pos2(row.left() + 12.0, row.center().y), group.collapsed);
+        // Cerrado, el grupo resume lo que pasa en sus sesiones.
+        let members: Vec<Id> = self.state.members(id).collect();
+        let tabs: Vec<Id> = members.iter().filter(|_| group.collapsed).flat_map(|&m| self.session_tabs(m)).collect();
+        let end = self.marks(ui, row, id, &tabs, members.len());
+        let label = Rect::from_min_max(row.min + vec2(24.0, 0.0), pos2(end, row.bottom()));
+        if self.renaming(ui, Item::Group(id), label) {
+            return;
+        }
+        clipped(ui, label, &group.name, theme::ui_medium(11.5), TEXT_MID);
+        self.drag_and_drop(ui, &response, Item::Group(id), row, actions);
+        if response.double_clicked() {
+            actions.push(Action::Rename(Item::Group(id)));
+        } else if response.clicked() {
+            actions.push(Action::ToggleGroup(id));
+        }
+        response.context_menu(|ui| {
+            if ui.button("Renombrar").clicked() {
+                actions.push(Action::Rename(Item::Group(id)));
+            }
+            self.pin_button(ui, id, actions);
+            if ui.button("Nueva sesión aquí").clicked() {
+                actions.push(Action::NewSession(Some(id)));
+            }
+            if ui.button("Nuevas notas aquí").clicked() {
+                actions.push(Action::NewNotes(Some(id)));
+            }
+            ui.separator();
+            if ui.button("Desagrupar").clicked() {
+                actions.push(Action::RemoveGroup(id));
+            }
+        });
+    }
+
+    fn session_row(&mut self, ui: &mut Ui, id: Id, indent: f32, actions: &mut Vec<Action>) {
+        let Some(session) = self.state.session(id).cloned() else { return };
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click_and_drag());
+        let row = rect.shrink2(vec2(8.0, 1.0));
+        let selected = self.state.active == Some(id);
+        if selected || response.hovered() {
+            ui.painter().rect_filled(row, 6, if selected { SELECTED } else { HOVER });
+        }
+        let color = theme::SESSION_COLORS[session.color % theme::SESSION_COLORS.len()].1;
+        let left = row.left() + indent;
+        let dot = Rect::from_center_size(pos2(left + 12.0, row.center().y), vec2(7.0, 7.0));
+        if session.notes {
+            for (y, width) in [(-3.0, 8.0), (0.0, 8.0), (3.0, 5.0)] {
+                let x = dot.center().x - 4.0;
+                ui.painter().hline(x..=x + width, dot.center().y + y, Stroke::new(1.4, color));
+            }
+        } else {
+            ui.painter().rect_filled(dot, 2, color);
+        }
+
+        let count = if session.tabs.len() > 1 { session.tabs.len() } else { 0 };
+        let end = self.marks(ui, row, id, &self.session_tabs(id), count);
+        let label = Rect::from_min_max(pos2(left + 23.0, row.top()), pos2(end, row.bottom()));
+        if self.renaming(ui, Item::Session(id), label) {
+            return;
+        }
+        let ink = if selected { TEXT } else { TEXT_MID };
+        clipped(ui, label, &session.title(), theme::ui(12.0), ink);
+
+        self.drag_and_drop(ui, &response, Item::Session(id), row, actions);
+        if response.double_clicked() {
+            actions.push(Action::Rename(Item::Session(id)));
+        } else if response.clicked() {
+            actions.push(Action::Select(id));
+        }
+        response.context_menu(|ui| {
+            if ui.button("Renombrar").clicked() {
+                actions.push(Action::Rename(Item::Session(id)));
+            }
+            self.pin_button(ui, id, actions);
+            ui.menu_button("Mover a grupo", |ui| {
+                for g in self.state.groups.iter().filter(|g| Some(g.id) != session.group) {
+                    if ui.button(&g.name).clicked() {
+                        actions.push(Action::ToGroup(id, Some(g.id)));
+                    }
+                }
+                if session.group.is_some() && ui.button("Sin grupo").clicked() {
+                    actions.push(Action::ToGroup(id, None));
+                }
+                if ui.button("Grupo nuevo…").clicked() {
+                    actions.push(Action::ToNewGroup(id));
+                }
+            });
+            ui.menu_button("Color", |ui| {
+                for (i, (name, color)) in theme::SESSION_COLORS.iter().enumerate() {
+                    if ui.button(egui::RichText::new(*name).color(*color)).clicked() {
+                        actions.push(Action::Color(id, i));
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Cerrar sesión").clicked() {
+                actions.push(Action::AskCloseSession(id));
+            }
+        });
+    }
+
+    fn pin_button(&self, ui: &mut Ui, id: Id, actions: &mut Vec<Action>) {
+        if ui.button(if self.state.is_pinned(id) { "Desfijar" } else { "Fijar arriba" }).clicked() {
+            actions.push(Action::TogglePin(id));
+        }
+    }
+
+    /// Señales a la derecha de una fila: fijada, agente, campana y, si no pasa
+    /// nada, el número. Devuelve hasta dónde puede llegar el nombre.
+    fn marks(&self, ui: &Ui, row: Rect, id: Id, tabs: &[Id], count: usize) -> f32 {
+        let mut at = pos2(row.right() - 13.0, row.center().y);
+        if self.state.is_pinned(id) {
+            pin_icon(ui, at, Stroke::new(1.1, TEXT_DIM));
+            at.x -= 15.0;
+        }
+        let agent = self.agent(tabs);
+        if let Some(agent) = agent {
+            agent_icon(ui, at, agent, ("agent", id));
+            at.x -= 15.0;
+        }
+        if tabs.iter().any(|t| self.alerts.contains(t)) {
+            ui.painter().circle_filled(at, 3.5, ACCENT);
+            at.x -= 15.0;
+        } else if agent.is_none() && count > 0 {
+            let right = at + vec2(3.0, 0.0);
+            let text = ui.painter().text(right, Align2::RIGHT_CENTER, count.to_string(), theme::ui(10.5), TEXT_DIM);
+            at.x = text.left() - 10.0;
+        }
+        at.x + 5.0
+    }
+
+    fn drag_and_drop(&self, ui: &Ui, response: &Response, item: Item, row: Rect, actions: &mut Vec<Action>) {
+        response.dnd_set_drag_payload(item);
+        // Al soltar se consume la carga, para que solo una fila la reciba.
+        let released = response.dnd_release_payload::<Item>();
+        let dropped = released.is_some();
+        let Some(from) = released.or_else(|| response.dnd_hover_payload::<Item>()) else { return };
+        let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) else { return };
+        let Some((spot, mark)) = self.drop_spot(*from, item, row, pointer.y) else { return };
+        if dropped {
+            actions.push(Action::Drop(*from, spot));
+        } else if let Some(y) = mark {
+            ui.painter().hline(row.x_range(), y, Stroke::new(2.0, ACCENT));
+        } else {
+            ui.painter().rect_stroke(row, 6, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+        }
+    }
+
+    /// Dónde caería `from` sobre la fila `on`, y la altura de la línea que lo
+    /// indica (sin línea: se resalta la fila).
+    fn drop_spot(&self, from: Item, on: Item, row: Rect, y: f32) -> Option<(Spot, Option<f32>)> {
+        let edge = |after| if after { row.bottom() + 1.0 } else { row.top() - 1.0 };
+        let after = y > row.center().y;
+        match (from, on) {
+            (Item::Session(a), Item::Session(b)) if a != b => Some((Spot::Beside(b, after), Some(edge(after)))),
+            // El borde del grupo es "junto a"; el centro, "dentro".
+            (Item::Session(_), Item::Group(g)) => {
+                let open = self.state.groups.iter().any(|x| x.id == g && !x.collapsed) && self.state.members(g).count() > 0;
+                let margin = row.height() * 0.3;
+                if y < row.top() + margin {
+                    Some((Spot::Top(g, false), Some(edge(false))))
+                } else if !open && y > row.bottom() - margin {
+                    Some((Spot::Top(g, true), Some(edge(true))))
+                } else {
+                    Some((Spot::Into(g), None))
+                }
+            },
+            // Un grupo se coloca respecto al bloque completo de otro.
+            (Item::Group(a), Item::Session(_) | Item::Group(_)) => {
+                let (target, index) = match on {
+                    Item::Session(s) => match self.state.home(s) {
+                        Some(g) => (g, 1 + self.state.members(g).position(|m| m == s)?),
+                        None => return Some((Spot::Top(s, after), Some(edge(after)))),
+                    },
+                    Item::Group(g) => (g, 0),
+                    Item::Tab(_) => return None,
+                };
+                if target == a {
+                    return None;
+                }
+                let collapsed = self.state.groups.iter().any(|g| g.id == target && g.collapsed);
+                let below = if collapsed { 0 } else { self.state.members(target).count() - index };
+                let top = row.top() - index as f32 * ROW_STEP;
+                let bottom = row.bottom() + below as f32 * ROW_STEP;
+                let after = y > (top + bottom) / 2.0;
+                Some((Spot::Top(target, after), Some(if after { bottom + 1.0 } else { top - 1.0 })))
+            },
+            _ => None,
+        }
+    }
+
+    /// Si `item` se está renombrando dibuja el campo de texto y devuelve `true`.
+    fn renaming(&mut self, ui: &mut Ui, item: Item, rect: Rect) -> bool {
+        let Some(rename) = self.rename.as_mut().filter(|r| r.item == item) else { return false };
+        let id = UiId::new("rename");
+        let field = Rect::from_center_size(rect.center(), vec2(rect.width(), 19.0));
+        ui.painter().rect_filled(field.expand2(vec2(4.0, 0.0)), 4, CHROME);
+        ui.painter().rect_stroke(field.expand2(vec2(4.0, 0.0)), 4, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
+        let edit = TextEdit::singleline(&mut rename.text)
+            .id(id)
+            .font(theme::ui(12.0))
+            .frame(Frame::NONE)
+            .margin(Margin::symmetric(0, 2))
+            .desired_width(field.width());
+        let mut child = ui.new_child(UiBuilder::new().max_rect(field));
+        let output = edit.show(&mut child);
+        if !rename.started {
+            rename.started = true;
+            output.response.request_focus();
+            let end = rename.text.chars().count();
+            let mut state = output.state;
+            let range = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(end),
+            );
+            state.cursor.set_char_range(Some(range));
+            state.store(ui.ctx(), id);
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.rename = None;
+        } else if output.response.lost_focus() {
+            let rename = self.rename.take().unwrap();
+            self.finish_rename(rename);
+        }
+        true
+    }
+
+    // --- Pestañas ---
+
+    fn tab_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let bar = ui.max_rect();
+        let response = ui.interact(bar, ui.id().with("bar"), Sense::click_and_drag());
+        drag_window(ui, &response);
+
+        let mut x = bar.left() + 10.0;
+        if !self.state.sidebar {
+            let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            x = bar.left() + if full { 10.0 } else { LIGHTS };
+            let rect = Rect::from_center_size(pos2(x + 13.0, bar.top() + LIGHTS_Y), vec2(BUTTON, BUTTON));
+            if icon_button(ui, rect, "sidebar", "Mostrar barra lateral (⌘B)", sidebar_icon) {
+                actions.push(Action::ToggleSidebar);
+            }
+            x += 36.0;
+        }
+        let button = Rect::from_center_size(pos2(bar.right() - 18.0, bar.center().y), vec2(BUTTON, BUTTON));
+        if icon_button(ui, button, "files", "Archivos (⇧⌘B)", files_icon) {
+            actions.push(Action::ToggleFiles);
+        }
+        let Some(session) = self.state.current().cloned() else { return };
+
+        let room = button.left() - x - 40.0;
+        let width = (room / session.tabs.len().max(1) as f32).clamp(40.0, 150.0);
+        let top = bar.top() + 5.0;
+        let dragging = matches!(egui::DragAndDrop::payload::<Item>(ui.ctx()).as_deref(), Some(Item::Tab(_)));
+        for (i, tab) in session.tabs.iter().enumerate() {
+            let rect = Rect::from_min_max(pos2(x, top), pos2(x + width, bar.bottom()));
+            x += width;
+            let response = ui.interact(rect, ui.id().with(("tab", tab.id)), Sense::click_and_drag());
+            let active = i == session.active;
+            let hovered = ui.rect_contains_pointer(rect);
+            let corners = CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
+            if active || hovered {
+                ui.painter().rect_filled(rect, corners, if active { SURFACE } else { HOVER });
+            }
+            let closable = width > 80.0 && (active || hovered);
+            let pad = if closable || self.alerts.contains(&tab.id) { 28.0 } else { 12.0 };
+            let mut label = Rect::from_min_max(rect.min + vec2(12.0, 0.0), rect.max - vec2(pad, 0.0));
+            if let Some(agent) = self.agent(&[tab.id]) {
+                agent_icon(ui, label.left_center() + vec2(4.0, 0.0), agent, ("agent-tab", tab.id));
+                label.min.x += 15.0;
+            }
+            if self.renaming(ui, Item::Tab(tab.id), label) {
+                continue;
+            }
+            let ink = if active { TEXT } else { TEXT_MID };
+            clipped(ui, label, &self.tab_label(tab.id), theme::ui(11.5), ink);
+
+            let corner = pos2(rect.right() - 16.0, rect.center().y);
+            if closable {
+                let area = Rect::from_center_size(corner, vec2(18.0, 18.0));
+                if icon_button(ui, area, ("close", tab.id), "Cerrar (⌘W)", cross_icon) {
+                    actions.push(Action::AskCloseTab(tab.id));
+                }
+            } else if self.alerts.contains(&tab.id) {
+                ui.painter().circle_filled(corner, 3.5, ACCENT);
+            }
+
+            response.dnd_set_drag_payload(Item::Tab(tab.id));
+            let after = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.x > rect.center().x);
+            if dragging && response.dnd_hover_payload::<Item>().is_some_and(|f| *f != Item::Tab(tab.id)) {
+                let edge = if after { rect.right() } else { rect.left() };
+                ui.painter().vline(edge, rect.y_range(), Stroke::new(2.0, ACCENT));
+            }
+            if dragging
+                && let Some(from) = response.dnd_release_payload::<Item>()
+                && let Item::Tab(from) = *from
+            {
+                actions.push(Action::MoveTab(from, i + after as usize));
+            }
+            if response.double_clicked() {
+                actions.push(Action::Rename(Item::Tab(tab.id)));
+            } else if response.clicked() {
+                actions.push(Action::SelectTab(i));
+            } else if response.clicked_by(PointerButton::Middle) {
+                actions.push(Action::AskCloseTab(tab.id));
+            }
+            response.context_menu(|ui| {
+                if ui.button("Renombrar").clicked() {
+                    actions.push(Action::Rename(Item::Tab(tab.id)));
+                }
+                if ui.button("Cerrar").clicked() {
+                    actions.push(Action::AskCloseTab(tab.id));
+                }
+            });
+        }
+        let plus = Rect::from_center_size(pos2(x + 20.0, top + (bar.bottom() - top) / 2.0), vec2(BUTTON, BUTTON));
+        let tip = if session.notes { "Nueva nota (⌘T)" } else { "Nueva consola (⌘T)" };
+        if icon_button(ui, plus, "new-tab", tip, plus_icon) {
+            actions.push(Action::NewTab);
+        }
+
+        if let Some(tab) = session.tabs.get(session.active) {
+            let left = plus.right() + 16.0;
+            if button.left() - left > 120.0 {
+                let rect = Rect::from_min_max(pos2(left, top), pos2(button.left() - 6.0, bar.bottom()));
+                let mut child = ui.new_child(
+                    UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)),
+                );
+                let (text, color) = match self.notes.get(&tab.id).map(|n| &n.error) {
+                    Some(Some(error)) => (format!("No se pudo guardar: {error}"), theme::SESSION_COLORS[5].1),
+                    Some(None) => (String::new(), TEXT_DIM),
+                    None => (short_path(&tab.cwd), TEXT_DIM),
+                };
+                let text = egui::RichText::new(text).font(theme::ui(11.0)).color(color);
+                child.add(egui::Label::new(text).truncate().sense(Sense::empty()));
+            }
+        }
+    }
+
+    // --- Consola activa ---
+
+    /// Abre el shell de una pestaña, con el programa que tenía al cerrar.
+    fn launch(&mut self, id: Id, size: (usize, usize), ctx: &egui::Context) {
+        let Some(tab) = self.state.sessions.iter().flat_map(|s| &s.tabs).find(|t| t.id == id) else { return };
+        let resume = tab.run.as_ref().and_then(restore::plan);
+        // El permiso pudo concederse después de arrancar.
+        self.hooks.quiet = self.notifier.as_ref().is_some_and(Notifier::allowed);
+        match Terminal::spawn(id, &tab.cwd, ctx, self.notices.0.clone(), &self.hooks, resume, size) {
+            Ok(terminal) => {
+                self.consoles.insert(id, Console { terminal, view: View::default() });
+            },
+            Err(err) => {
+                self.failed.insert(id, err.to_string());
+            },
+        }
+    }
+
+    /// Relanza lo que quedó corriendo en las pestañas que no se ven, con el
+    /// tamaño de la visible. De a una por cuadro, para no frenar el arranque.
+    fn restore_next(&mut self, ctx: &egui::Context) {
+        let Some(size) = self.current_tab().and_then(|t| self.consoles.get(&t)).map(|c| c.terminal.dimensions())
+        else {
+            return;
+        };
+        while let Some(id) = self.pending.pop() {
+            if !self.consoles.contains_key(&id) && !self.failed.contains_key(&id) {
+                self.launch(id, size, ctx);
+                ctx.request_repaint();
+                return;
+            }
+        }
+    }
+
+    /// Recoge carpeta y programa de todas las consolas que tuvieron actividad.
+    fn poll_consoles(&mut self, ctx: &egui::Context) {
+        let current = self.current_tab();
+        for (id, console) in &mut self.consoles {
+            let before = console.terminal.agent();
+            let status = console.terminal.poll();
+            if console.terminal.agent() != before {
+                ctx.request_repaint();
+            }
+            let Some(status) = status else { continue };
+            let Some(tab) = self.state.sessions.iter_mut().flat_map(|s| &mut s.tabs).find(|t| t.id == *id) else {
+                continue;
+            };
+            if Some(*id) == current {
+                // Hubo actividad: pudo crear o borrar archivos.
+                self.files.refresh();
+            }
+            if let Some(cwd) = status.cwd.filter(|cwd| *cwd != tab.cwd) {
+                tab.cwd = cwd;
+                self.dirty = true;
+            }
+            if let Some(run) = status.run.filter(|run| *run != tab.run) {
+                tab.run = run;
+                self.dirty = true;
+            }
+            if self.dirty {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn console(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let current = self.current_tab();
+        for (id, console) in &self.consoles {
+            console.terminal.set_visible(Some(*id) == current);
+        }
+        let Some(id) = current else {
+            let (text, button) = match self.state.current() {
+                Some(s) if s.notes => ("Esta sesión no tiene notas", "Nueva nota   ⌘T"),
+                Some(_) => ("Esta sesión no tiene consolas abiertas", "Abrir consola   ⌘T"),
+                None => ("No hay sesiones", "Nueva sesión   ⌘N"),
+            };
+            let center = Rect::from_center_size(ui.max_rect().center(), vec2(320.0, 70.0));
+            ui.scope_builder(UiBuilder::new().max_rect(center), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(text).color(TEXT_MID));
+                    ui.add_space(10.0);
+                    if ui.button(button).clicked() {
+                        actions.push(Action::NewTab);
+                    }
+                });
+            });
+            return;
+        };
+
+        let overlay = self.palette.is_some()
+            || self.rename.is_some() || self.confirm.is_some() || egui::Popup::is_any_open(ui.ctx());
+        if self.state.current().is_some_and(|s| s.notes) {
+            match self.notes.get_mut(&id) {
+                Some(note) if !note.unreadable => note.show(ui, self.state.font_size, !overlay),
+                note => {
+                    let reason = note.and_then(|n| n.error.clone()).or(self.failed.get(&id).cloned());
+                    let text = format!("No se pudo abrir la nota: {}", reason.unwrap_or_default());
+                    ui.centered_and_justified(|ui| ui.label(text));
+                },
+            }
+            return;
+        }
+
+        // Las consolas arrancan al verlas por primera vez.
+        if !self.consoles.contains_key(&id) && !self.failed.contains_key(&id) {
+            self.launch(id, (80, 24), ui.ctx());
+        }
+        if ui.input(|i| i.focused) {
+            self.seen(id);
+        }
+        let Some(console) = self.consoles.get_mut(&id) else {
+            let reason = self.failed.get(&id).cloned().unwrap_or_default();
+            ui.centered_and_justified(|ui| ui.label(format!("No se pudo abrir la consola: {reason}")));
+            return;
+        };
+
+        // Archivos arrastrados: se pega su ruta.
+        let dropped = ui.input(|i| i.raw.dropped_files.clone());
+        let paths: Vec<String> =
+            dropped.iter().filter_map(|f| f.path.as_ref()).map(|p| view::quote_path(&p.to_string_lossy())).collect();
+        if !paths.is_empty() {
+            let mode = *console.terminal.term.lock().mode();
+            console.terminal.write(crate::keys::paste(&format!("{} ", paths.join(" ")), mode));
+        }
+
+        view::show(ui, &mut console.terminal, &mut console.view, self.state.font_size, !overlay);
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.confirm else { return };
+        let tabs = self.affected(what);
+        let count = self.busy(&tabs);
+        let written = self.written(&tabs);
+        let unsaved = self.unsaved(what);
+        if count + unsaved + written == 0 {
+            // El programa terminó mientras se preguntaba.
+            self.confirm = None;
+            self.close(what, ctx);
+            return;
+        }
+        let title = match what {
+            Close::Tab(_) if written > 0 => "¿Cerrar esta nota?",
+            Close::Tab(_) => "¿Cerrar esta consola?",
+            Close::Session(_) => "¿Cerrar esta sesión?",
+            Close::App => "¿Salir de elepe console?",
+        };
+        let mut detail = match count {
+            0 => String::new(),
+            1 => "Hay 1 programa en ejecución y se va a detener. ".to_owned(),
+            n => format!("Hay {n} programas en ejecución y se van a detener. "),
+        };
+        if what == Close::App && count > 0 {
+            detail += "Al reabrir se retoma lo que se pueda. ";
+        }
+        match written {
+            0 => {},
+            1 => detail += "Sale de la app, pero su texto queda en la carpeta “notas/cerradas”. ",
+            n => detail += &format!("Sus {n} notas salen de la app, pero el texto queda en la carpeta “notas/cerradas”. "),
+        }
+        match unsaved {
+            0 => {},
+            1 => detail += "Hay 1 archivo sin guardar y se perderán sus cambios.",
+            n => detail += &format!("Hay {n} archivos sin guardar y se perderán sus cambios."),
+        }
+        let mut answer = None;
+        let frame = Frame::popup(&ctx.global_style()).inner_margin(20).corner_radius(10);
+        let modal = Modal::new(UiId::new("confirm")).frame(frame).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.label(egui::RichText::new(title).font(theme::ui_medium(15.0)));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(detail).color(TEXT_MID));
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().button_padding = vec2(12.0, 5.0);
+                if ui.button("Cerrar").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancelar").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            answer = Some(true);
+        }
+        if modal.should_close() {
+            answer = Some(false);
+        }
+        if let Some(yes) = answer {
+            self.confirm = None;
+            if yes {
+                self.close(what, ctx);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.drain_notices(&ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            let tabs = self.affected(Close::App);
+            if self.busy(&tabs) + self.unsaved(Close::App) > 0 {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.confirm = Some(Close::App);
+            }
+        }
+
+        let mut actions = Vec::new();
+        if self.confirm.is_none() {
+            self.shortcuts(&ctx, &mut actions);
+        }
+
+        if self.state.sidebar {
+            let panel = Panel::left("sidebar")
+                .frame(Frame::NONE.fill(CHROME))
+                .show_separator_line(false)
+                .default_size(self.state.sidebar_width)
+                .size_range(140.0..=420.0)
+                .show(ui, |ui| self.sidebar(ui, &mut actions));
+            let width = panel.response.rect.width();
+            if (width - self.state.sidebar_width).abs() > 0.5 {
+                self.state.sidebar_width = width;
+                self.dirty = true;
+            }
+        }
+        if self.state.files {
+            let root = self.state.current().map(|s| s.tabs.get(s.active).map_or(&s.cwd, |t| &t.cwd).clone());
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(true)))) {
+                self.files.refresh();
+            }
+            let panel = Panel::right("files")
+                .frame(Frame::NONE.fill(CHROME))
+                .show_separator_line(false)
+                .default_size(self.state.files_width)
+                .size_range(150.0..=600.0)
+                .show(ui, |ui| root.and_then(|root| self.files.show(ui, &root)));
+            actions.extend(panel.inner.map(Action::OpenFile));
+            let width = panel.response.rect.width();
+            if (width - self.state.files_width).abs() > 0.5 {
+                self.state.files_width = width;
+                self.dirty = true;
+            }
+        }
+        Panel::top("tabs")
+            .frame(Frame::NONE.fill(CHROME))
+            .show_separator_line(false)
+            .exact_size(BAR)
+            .show(ui, |ui| self.tab_bar(ui, &mut actions));
+        let corners = CornerRadius { nw: 10 * self.state.sidebar as u8, ..CornerRadius::ZERO };
+        ui.painter().rect_filled(ui.available_rect_before_wrap(), 0, CHROME);
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(SURFACE).corner_radius(corners))
+            .show(ui, |ui| self.console(ui, &mut actions));
+
+        let now = self.quitting || ctx.input(|i| !i.focused || i.viewport().close_requested());
+        for note in self.notes.values_mut() {
+            note.autosave(&ctx, now);
+        }
+        self.restore_next(&ctx);
+        self.poll_consoles(&ctx);
+        self.watch_agents(&ctx);
+        self.search(&ctx, &mut actions);
+        self.confirm_dialog(&ctx);
+        if !actions.is_empty() {
+            ctx.request_repaint();
+        }
+        for action in actions {
+            self.apply(action, &ctx);
+        }
+        self.editor_windows(&ctx);
+
+        let title = self.state.current().map_or("elepe console".to_owned(), |s| s.title());
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        let viewport = ctx.input(|i| {
+            let v = i.viewport();
+            (!v.fullscreen.unwrap_or(false) && !v.minimized.unwrap_or(false)).then_some(v.inner_rect).flatten()
+        });
+        if let Some(size) = viewport.map(|r| [r.width().round(), r.height().round()])
+            && size != self.state.window
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.state.window = size;
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.dirty = false;
+            if let Err(err) = self.state.save(&self.path) {
+                eprintln!("no se pudo guardar {}: {err}", self.path.display());
+            }
+        }
+    }
+}
+
+fn editor_id(path: &Path) -> ViewportId {
+    ViewportId::from_hash_of(("editor", path))
+}
+
+fn is_shortcut(key: Key, shift: bool, alt: bool) -> bool {
+    use Key::*;
+    match key {
+        ArrowUp | ArrowDown | ArrowLeft | ArrowRight => alt,
+        W | R | B => true,
+        P => shift,
+        N => true,
+        T | O | K | Q | M | H => !shift,
+        Plus | Equals | Minus | Num0 => true,
+        _ => digit(key).is_some(),
+    }
+}
+
+fn digit(key: Key) -> Option<usize> {
+    let name = key.name().as_bytes();
+    (name.len() == 1 && (b'1'..=b'9').contains(&name[0])).then(|| (name[0] - b'0') as usize)
+}
+
+fn hide_app() {
+    #[cfg(target_os = "macos")]
+    if let Some(main) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main).hide(None);
+    }
+}
+
+fn drag_window(ui: &Ui, response: &Response) {
+    if response.double_clicked() {
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    } else if response.drag_started_by(PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+
+/// Texto de una línea, recortado con "…" y centrado en vertical.
+pub fn clipped(ui: &Ui, rect: Rect, text: &str, font: egui::FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(rect.left(), y), galley, color);
+}
+
+fn icon_button(ui: &Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, tip: &str, draw: fn(&Ui, Pos2, Stroke)) -> bool {
+    let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, 5, SELECTED);
+        ui.set_cursor_icon(CursorIcon::Default);
+    }
+    draw(ui, rect.center(), Stroke::new(1.2, if hovered { TEXT } else { TEXT_DIM }));
+    response.on_hover_text(tip).clicked()
+}
+
+fn plus_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    ui.painter().hline(c.x - 5.0..=c.x + 5.0, c.y, stroke);
+    ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, stroke);
+}
+
+fn cross_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let d = 3.5;
+    ui.painter().line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
+    ui.painter().line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+}
+
+fn sidebar_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let rect = Rect::from_center_size(c, vec2(14.0, 12.0));
+    ui.painter().rect_stroke(rect, 2, stroke, egui::StrokeKind::Middle);
+    ui.painter().vline(rect.left() + 4.5, rect.y_range(), stroke);
+}
+
+fn files_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let rect = Rect::from_center_size(c, vec2(14.0, 12.0));
+    ui.painter().rect_stroke(rect, 2, stroke, egui::StrokeKind::Middle);
+    ui.painter().vline(rect.right() - 4.5, rect.y_range(), stroke);
+}
+
+fn pin_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let p = |x: f32, y: f32| c + vec2(x, y);
+    ui.painter().line_segment([p(-2.5, -4.5), p(2.5, -4.5)], stroke);
+    let body = vec![p(-1.7, -4.5), p(-1.7, -1.0), p(-3.5, 1.0), p(3.5, 1.0), p(1.7, -1.0), p(1.7, -4.5)];
+    ui.painter().add(egui::Shape::line(body, stroke));
+    ui.painter().line_segment([p(0.0, 1.0), p(0.0, 5.0)], stroke);
+}
+
+/// Un arco que gira si el agente trabaja; un punto si espera respuesta.
+fn agent_icon(ui: &Ui, c: Pos2, agent: Agent, id: impl std::hash::Hash + std::fmt::Debug) {
+    let tip = match agent {
+        Agent::Waiting => {
+            ui.painter().circle_filled(c, 3.5, theme::WAITING);
+            ui.painter().circle_stroke(c, 5.5, Stroke::new(1.0, theme::WAITING.gamma_multiply(0.45)));
+            "El agente espera tu respuesta"
+        },
+        Agent::Working => {
+            // Gira a saltos, y solo con la ventana al frente, para gastar poco.
+            const STEP: f64 = 0.15;
+            let (time, focused) = ui.input(|i| (i.time, i.focused));
+            let turn = if focused { (time / STEP) as i64 % 8 } else { 0 };
+            if focused {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(STEP));
+            }
+            let start = turn as f32 * std::f32::consts::TAU / 8.0;
+            let arc = (0..=12).map(|i| c + 4.0 * egui::Vec2::angled(start + i as f32 * 0.38)).collect();
+            ui.painter().add(egui::Shape::line(arc, Stroke::new(1.5, ACCENT)));
+            "Agente trabajando"
+        },
+    };
+    let area = Rect::from_center_size(c, vec2(14.0, 14.0));
+    ui.interact(area, ui.id().with(id), Sense::hover()).on_hover_text(tip);
+}
+
+fn note_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    for (y, width) in [(-4.0, 12.0), (0.0, 12.0), (4.0, 7.0)] {
+        ui.painter().hline(c.x - 6.0..=c.x - 6.0 + width, c.y + y, stroke);
+    }
+}
+
+fn folder_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let p = |x: f32, y: f32| c + vec2(x, y);
+    let points = vec![p(-6.5, 5.0), p(-6.5, -4.5), p(-2.0, -4.5), p(-0.5, -2.5), p(6.5, -2.5), p(6.5, 5.0)];
+    ui.painter().add(egui::Shape::closed_line(points, stroke));
+}
+
+pub fn chevron_icon(ui: &Ui, c: Pos2, collapsed: bool) {
+    let points = if collapsed {
+        vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)]
+    } else {
+        vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)]
+    };
+    ui.painter().add(egui::Shape::line(points, Stroke::new(1.3, TEXT_DIM)));
+}
+
+/// La app completa sin ventana: eventos de egui por un lado, shells reales por otro.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+    use eframe::egui::{ImeEvent, Modifiers, RawInput};
+    use std::time::{Duration, Instant};
+
+    struct Rig {
+        ctx: egui::Context,
+        app: App,
+        start: Instant,
+        path: PathBuf,
+        copied: Vec<String>,
+    }
+
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("elepe-{name}-{}/state.json", std::process::id()));
+            let ctx = egui::Context::default();
+            let app = App::new(&ctx, State::default(), path.clone());
+            let mut rig = Self { ctx, app, start: Instant::now(), path, copied: vec![] };
+            rig.frame(vec![]);
+            rig.frame(vec![]);
+            rig
+        }
+
+        fn frame_with(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0))),
+                time: Some(self.start.elapsed().as_secs_f64()),
+                focused: true,
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+            for command in output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    self.copied.push(text);
+                }
+            }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.frame_with(events, Modifiers::NONE);
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                self.frame_with(vec![event], modifiers);
+            }
+            self.frame(vec![]);
+        }
+
+        fn text(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.into())]);
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+            let modifiers = Modifiers::NONE;
+            self.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.button(pos, PointerButton::Primary, true);
+            self.button(pos, PointerButton::Primary, false);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.frame(vec![Event::PointerMoved(from)]);
+            self.button(from, PointerButton::Primary, true);
+            for i in 1..=6 {
+                self.frame(vec![Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
+            }
+            self.button(to, PointerButton::Primary, false);
+            self.frame(vec![]);
+        }
+
+        fn screen(&self) -> String {
+            let Some(c) = self.app.current_tab().and_then(|t| self.app.consoles.get(&t)) else {
+                return String::new();
+            };
+            let term = c.terminal.term.lock();
+            let end = Point::new(Line(term.screen_lines() as i32 - 1), Column(term.columns() - 1));
+            term.bounds_to_string(Point::new(Line(0), Column(0)), end)
+        }
+
+        fn wait(&mut self, what: &str, ok: impl Fn(&Self) -> bool) {
+            let start = Instant::now();
+            while !ok(self) {
+                assert!(start.elapsed() < Duration::from_secs(15), "tiempo agotado: {what}\n{}", self.screen());
+                std::thread::sleep(Duration::from_millis(20));
+                self.frame(vec![]);
+            }
+        }
+
+        fn ready(&mut self) {
+            self.wait("prompt", |r| !r.screen().trim().is_empty());
+        }
+
+        fn tabs(&self) -> usize {
+            self.app.state.current().map_or(0, |s| s.tabs.len())
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.path.parent().unwrap());
+        }
+    }
+
+    /// Fila `n` de la barra lateral.
+    fn row(n: usize) -> Pos2 {
+        pos2(90.0, BAR + HEAD + 3.0 + (ROW + 1.0) * n as f32 + ROW / 2.0)
+    }
+
+    const TERMINAL: Pos2 = pos2(600.0, 500.0);
+
+    #[test]
+    fn typing_dead_keys_and_paste_reach_the_shell() {
+        let mut r = Rig::new("typing");
+        r.ready();
+        r.text("echo [");
+        r.frame(vec![Event::Ime(ImeEvent::Preedit { text: "´".into(), active_range_chars: None })]);
+        r.frame(vec![Event::Ime(ImeEvent::Commit("á".into()))]);
+        r.frame(vec![Event::Paste("ñ]$((40+2))".into())]);
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("eco", |r| r.screen().contains("[áñ]42"));
+        r.text("cat");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("cat", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 1);
+        r.key(Key::C, Modifiers::CTRL);
+        r.wait("ctrl-c", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 0);
+    }
+
+    #[test]
+    fn selecting_and_copying() {
+        let mut r = Rig::new("copy");
+        r.ready();
+        r.text("clear; echo; echo uno dos tres");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("eco", |r| r.screen().contains("\nuno dos tres"));
+        let top = pos2(190.0 + 10.0, BAR + 6.0);
+        r.drag(top + vec2(1.0, 24.0), top + vec2(400.0, 24.0));
+        r.frame(vec![Event::Copy]);
+        assert_eq!(r.copied.last().map(|s| s.trim()), Some("uno dos tres"));
+    }
+
+    #[test]
+    fn tabs_open_close_and_exit() {
+        let mut r = Rig::new("tabs");
+        r.ready();
+        r.key(Key::T, Modifiers::COMMAND);
+        r.ready();
+        assert_eq!((r.tabs(), r.app.consoles.len()), (2, 2));
+        r.key(Key::Num1, Modifiers::COMMAND);
+        assert_eq!(r.app.state.current().unwrap().active, 0);
+        r.key(Key::Tab, Modifiers::CTRL);
+        assert_eq!(r.app.state.current().unwrap().active, 1);
+        r.key(Key::W, Modifiers::COMMAND);
+        assert_eq!((r.tabs(), r.app.consoles.len()), (1, 1));
+        // Al salir del shell la sesión se conserva, vacía.
+        r.text("exit");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("exit", |r| r.tabs() == 0);
+        assert_eq!(r.app.state.sessions.len(), 1);
+        r.key(Key::T, Modifiers::COMMAND);
+        r.ready();
+        assert_eq!(r.tabs(), 1);
+    }
+
+    #[test]
+    fn closing_a_busy_tab_asks_first() {
+        let mut r = Rig::new("busy");
+        r.ready();
+        r.text("sleep 60");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("sleep", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 1);
+        r.key(Key::W, Modifiers::COMMAND);
+        assert!(r.app.confirm.is_some() && r.tabs() == 1);
+        r.key(Key::Escape, Modifiers::NONE);
+        assert!(r.app.confirm.is_none() && r.tabs() == 1);
+        r.key(Key::W, Modifiers::COMMAND);
+        r.key(Key::Enter, Modifiers::NONE);
+        assert!(r.app.confirm.is_none() && r.tabs() == 0);
+    }
+
+    #[test]
+    fn rename_group_and_drag_sessions() {
+        let mut r = Rig::new("groups");
+        r.key(Key::N, Modifiers::COMMAND);
+        r.key(Key::N, Modifiers::COMMAND);
+        let ids = r.app.state.visual_order();
+        assert_eq!(ids.len(), 3);
+
+        // Doble clic renombra; el texto no llega a la consola.
+        r.click(row(0));
+        assert_eq!(r.app.state.active, Some(ids[0]));
+        r.click(row(0));
+        assert!(r.app.rename.is_some(), "doble clic abre el campo");
+        r.frame(vec![]);
+        r.text("Hotbagels");
+        r.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(r.app.state.session(ids[0]).unwrap().title(), "Hotbagels");
+        assert!(!r.screen().contains("Hotbagels"));
+
+        // Grupo nuevo a partir de la última sesión, con nombre.
+        let ctx = r.ctx.clone();
+        r.app.apply(Action::ToNewGroup(ids[2]), &ctx);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.text("Clientes");
+        r.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(r.app.state.groups[0].name, "Clientes");
+        let group = r.app.state.groups[0].id;
+
+        // Filas: 0 y 1 sueltas, 2 el grupo, 3 su sesión.
+        r.drag(row(0), row(2));
+        assert_eq!(r.app.state.session(ids[0]).unwrap().group, Some(group));
+        assert_eq!(r.app.state.visual_order(), [ids[1], ids[2], ids[0]]);
+        // Y de vuelta a la zona vacía.
+        r.drag(row(3), pos2(90.0, 600.0));
+        assert_eq!(r.app.state.session(ids[0]).unwrap().group, None);
+
+        r.frame(vec![Event::PointerMoved(TERMINAL)]);
+        assert_eq!(State::load(&r.path), r.app.state, "todo quedó guardado");
+    }
+
+    #[test]
+    fn drag_groups_among_loose_sessions() {
+        let mut r = Rig::new("order");
+        r.key(Key::N, Modifiers::COMMAND);
+        r.key(Key::N, Modifiers::COMMAND);
+        let [a, b, c] = r.app.state.visual_order()[..] else { panic!() };
+        let g = r.app.state.add_group("Lab".into(), c);
+        r.frame(vec![]);
+        let (up, down) = (vec2(0.0, -9.0), vec2(0.0, 9.0));
+
+        // Filas: a, b, Lab, c. El grupo sube al principio, con lo suyo.
+        r.drag(row(2), row(0) + up);
+        assert_eq!(r.app.state.top(), [g, a, b]);
+        assert_eq!(r.app.state.visual_order(), [c, a, b]);
+        // Filas: Lab, c, a, b. Queda entre las dos sueltas.
+        r.drag(row(0), row(2) + down);
+        assert_eq!(r.app.state.top(), [a, g, b]);
+        // Filas: a, Lab, c, b. Al borde de arriba del grupo: antes, sin entrar.
+        r.drag(row(3), row(1) + up);
+        assert_eq!(r.app.state.top(), [a, b, g]);
+        // Filas: a, b, Lab, c. A la zona vacía el grupo va al final.
+        r.drag(row(0), pos2(90.0, 600.0));
+        assert_eq!(r.app.state.top(), [b, g, a]);
+        r.drag(row(1), pos2(90.0, 600.0));
+        assert_eq!(r.app.state.top(), [b, a, g]);
+        assert_eq!(State::load(&r.path).top(), [b, a, g], "se conserva al reabrir");
+    }
+
+    #[test]
+    fn notes_have_blocks_and_survive_reopening() {
+        let mut r = Rig::new("notes");
+        r.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.frame(vec![]);
+        let texts = |r: &Rig| -> Vec<String> {
+            r.app.notes[&r.app.current_tab().unwrap()].texts().iter().map(|t| t.to_string()).collect()
+        };
+        assert!(r.app.state.current().unwrap().notes);
+        assert!(r.app.consoles.len() <= 1, "una nota no abre shell");
+        r.text("# Pendientes");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.text("uno");
+        r.key(Key::Enter, Modifiers::COMMAND);
+        r.text("dós");
+        assert_eq!(texts(&r), ["# Pendientes\nuno", "dós"]);
+        assert_eq!(r.app.tab_label(r.app.current_tab().unwrap()), "Pendientes");
+
+        // Las flechas cruzan entre bloques; retroceso borra uno vacío.
+        r.key(Key::ArrowUp, Modifiers::NONE);
+        r.text("!");
+        assert_eq!(texts(&r), ["# Pendientes\nuno!", "dós"]);
+        r.key(Key::Enter, Modifiers::ALT | Modifiers::SHIFT);
+        r.text("x");
+        assert_eq!(texts(&r)[0], "x");
+        r.key(Key::Backspace, Modifiers::NONE);
+        r.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(texts(&r), ["# Pendientes\nuno!", "dós"]);
+        // Dividir por el cursor, que quedó al principio del primero.
+        r.key(Key::ArrowDown, Modifiers::NONE);
+        r.key(Key::Enter, Modifiers::COMMAND | Modifiers::ALT);
+        assert_eq!(texts(&r), ["# Pendientes\n", "uno!", "dós"]);
+        r.key(Key::Enter, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.text("f");
+        r.key(Key::ArrowUp, Modifiers::COMMAND);
+        r.click(TERMINAL);
+        r.text("in");
+        assert_eq!(texts(&r).last().unwrap(), "fin");
+
+        // Se guarda solo, y luego queda en reposo.
+        let saved = texts(&r);
+        std::thread::sleep(Duration::from_millis(500));
+        r.frame(vec![]);
+        let tab = r.app.state.current().unwrap().tabs[0].clone();
+        let file = r.path.with_file_name("notas").join(tab.note.unwrap());
+        assert!(std::fs::read_to_string(&file).unwrap().ends_with("fin\n"));
+        r.ctx = egui::Context::default();
+        r.app = App::new(&r.ctx, State::load(&r.path), r.path.clone());
+        r.start = Instant::now();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert_eq!(texts(&r), saved);
+
+        // Otra nota, vacía: se cierra sin preguntar y sin dejar archivo.
+        r.key(Key::T, Modifiers::COMMAND);
+        assert_eq!(r.app.notes.len(), 2);
+        r.key(Key::W, Modifiers::COMMAND);
+        assert_eq!((r.app.notes.len(), r.tabs()), (1, 1));
+        // Con texto pregunta; el Enter del diálogo no se escribe en la nota.
+        r.key(Key::W, Modifiers::COMMAND);
+        assert!(r.app.confirm.is_some());
+        r.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(texts(&r), saved);
+        r.key(Key::W, Modifiers::COMMAND);
+        r.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((r.app.notes.len(), r.tabs()), (0, 0));
+        assert!(!file.exists());
+        let closed = std::fs::read_to_string(file.parent().unwrap().join("cerradas/nota-1.txt")).unwrap();
+        assert!(closed.contains("uno!") && closed.ends_with("fin\n"));
+    }
+
+    #[test]
+    fn agents_show_while_they_work() {
+        let mut r = Rig::new("agent");
+        r.ready();
+        let tab = r.app.current_tab().unwrap();
+        let state = |r: &Rig| r.app.agent(&[tab]);
+        // Un programa que se anuncia como Codex, y luego pide permiso.
+        r.text(r"printf '\e]0;\u280b probe\a'; read x; printf '\e]0;[ ! ] Action Required | probe\a'; cat");
+        r.key(Key::Enter, Modifiers::NONE);
+        // `read` es del propio shell: todavía no hay programa.
+        r.wait("título", |r| r.app.consoles[&tab].terminal.label() != "consola");
+        assert_eq!(state(&r), None);
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("espera", |r| state(r) == Some(Agent::Waiting));
+        assert_eq!(r.app.tab_label(tab), "probe");
+        r.key(Key::C, Modifiers::CTRL);
+        r.wait("libre", |r| state(r).is_none());
+        r.text(r"printf '\e]0;\u280b otro\a'; cat");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("trabaja", |r| state(r) == Some(Agent::Working));
+        r.key(Key::C, Modifiers::CTRL);
+        r.wait("termina", |r| state(r).is_none());
+    }
+
+    #[test]
+    fn finished_agents_notify_and_the_click_opens_their_tab() {
+        let mut r = Rig::new("click");
+        r.ready();
+        let (session, tab) = (r.app.state.active.unwrap(), r.app.current_tab().unwrap());
+        let group = r.app.state.add_group("Lab".into(), session);
+        let work = |r: &mut Rig, end: &str| {
+            r.text(&format!(r"printf '\e]0;\u280b tarea\a'; (sleep 2; printf '\e]0;{end}tarea\a') & cat"));
+            r.key(Key::Enter, Modifiers::NONE);
+            r.wait("trabaja", |r| r.app.agent(&[tab]) == Some(Agent::Working));
+        };
+        // Termina mientras se mira otra sesión.
+        work(&mut r, "");
+        r.key(Key::N, Modifiers::COMMAND);
+        r.wait("aviso", |r| r.app.sent.len() == 1);
+        assert_eq!(r.app.sent[0].tab, tab);
+        assert!(r.app.sent[0].title.ends_with("terminó"), "{}", r.app.sent[0].title);
+        assert_eq!(r.app.sent[0].subtitle, "tarea");
+        assert!(r.app.alerts.contains(&tab));
+
+        r.app.state.groups[0].collapsed = true;
+        r.app.notices.0.send((tab, Notice::Open)).unwrap();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert_eq!((r.app.state.active, r.app.current_tab()), (Some(session), Some(tab)));
+        assert!(!r.app.state.groups.iter().any(|g| g.id == group && g.collapsed));
+        assert!(r.app.alerts.is_empty() && r.app.notified.is_empty());
+
+        // Si la pestaña está a la vista no hace falta avisar.
+        r.key(Key::C, Modifiers::CTRL);
+        r.wait("libre", |r| r.app.busy(&[tab]) == 0);
+        work(&mut r, "[ ! ] Action Required | ");
+        r.wait("espera", |r| r.app.agent(&[tab]) == Some(Agent::Waiting));
+        r.wait("asentado", |r| r.app.working.is_empty());
+        assert_eq!(r.app.sent.len(), 1);
+        // Un clic en la notificación de algo ya cerrado no rompe nada.
+        r.app.notices.0.send((999, Notice::Open)).unwrap();
+        r.frame(vec![]);
+        assert_eq!(r.app.current_tab(), Some(tab));
+    }
+
+    #[test]
+    fn idle_app_does_not_repaint() {
+        let mut r = Rig::new("idle");
+        r.ready();
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_secs(2) {
+            r.frame(vec![]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!r.ctx.has_requested_repaint(), "{:?}", r.ctx.repaint_causes());
+    }
+
+    #[test]
+    fn palette_finds_sessions_and_does_not_type_in_the_shell() {
+        let mut r = Rig::new("palette");
+        r.key(Key::N, Modifiers::COMMAND);
+        let ids = r.app.state.visual_order();
+        r.app.state.session_mut(ids[0]).unwrap().name = Some("Diseño".into());
+        r.app.state.session_mut(ids[1]).unwrap().name = Some("Otra".into());
+        r.ready();
+        r.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(r.app.palette.is_some());
+        r.text("diseno");
+        r.key(Key::Enter, Modifiers::NONE);
+        assert!(r.app.palette.is_none());
+        assert_eq!(r.app.state.active, Some(ids[0]));
+        r.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.key(Key::Escape, Modifiers::NONE);
+        assert!(r.app.palette.is_none());
+        r.app.state.active = Some(ids[1]);
+        r.frame(vec![]);
+        assert!(!r.screen().contains("diseno"));
+        // La P mayúscula se sigue pudiendo escribir.
+        r.key(Key::P, Modifiers::SHIFT);
+        r.text("P-ok");
+        r.wait("P", |r| r.app.palette.is_none() && r.screen().contains("P-ok"));
+    }
+
+    #[test]
+    fn explorer_follows_the_shell_and_opens_the_editor() {
+        let mut r = Rig::new("files");
+        r.ready();
+        let dir = std::fs::canonicalize(r.path.parent().unwrap()).unwrap().join("proyecto");
+        std::fs::create_dir_all(dir.join("carpeta")).unwrap();
+        std::fs::write(dir.join("carpeta/dentro.txt"), "hola\n").unwrap();
+        r.key(Key::B, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(r.app.state.files);
+        r.text(&format!("cd {}", dir.display()));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("cd", |r| r.app.state.current().unwrap().tabs[0].cwd == dir);
+
+        // Un clic despliega la carpeta; doble clic abre el archivo.
+        let file_row = |n: f32| pos2(1200.0 - 100.0, 34.0 + 3.0 + 22.0 * n + 11.0);
+        r.click(file_row(0.0));
+        r.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(700));
+        r.click(file_row(1.0));
+        assert!(r.app.editors.is_empty(), "un solo clic no abre");
+        r.click(file_row(1.0));
+        r.frame(vec![]);
+        assert_eq!(r.app.editors.len(), 1);
+        assert_eq!(r.app.editors[0].0, dir.join("carpeta/dentro.txt"));
+    }
+
+    #[test]
+    fn reopening_brings_running_programs_back() {
+        let mut r = Rig::new("reopen");
+        r.ready();
+        // `tail -f` se relanza solo; `sleep` queda escrito; ambos en su carpeta.
+        r.text("cd /usr/lib");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.text("tail -f /dev/null");
+        r.key(Key::Enter, Modifiers::NONE);
+        let line = |r: &Rig, i: usize| {
+            r.app.state.current().and_then(|s| s.tabs.get(i)?.run.clone()).map(|run| run.line)
+        };
+        r.wait("tail", |r| line(r, 0).as_deref() == Some("tail -f /dev/null"));
+        r.key(Key::T, Modifiers::COMMAND);
+        r.ready();
+        r.text("sleep 77");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("sleep", |r| line(r, 1).as_deref() == Some("sleep 77"));
+
+        // Cerrar y volver a abrir leyendo el archivo guardado.
+        let saved = State::load(&r.path);
+        r.ctx = egui::Context::default();
+        r.app = App::new(&r.ctx, saved, r.path.clone());
+        r.start = Instant::now();
+        r.wait("escrito", |r| r.screen().contains("sleep 77"));
+        // La pestaña del tail no se ha visto y aun así ya está corriendo.
+        let first = r.app.state.current().unwrap().tabs[0].id;
+        r.wait("tail otra vez", |r| r.app.busy(&[first]) == 1);
+        let second = r.app.current_tab().unwrap();
+        assert_eq!(r.app.busy(&[second]), 0, "lo dudoso no se ejecuta solo");
+        r.wait("nota", |r| r.app.state.current().unwrap().tabs[0].cwd == Path::new("/usr/lib"));
+        assert_eq!(line(&r, 1).as_deref(), Some("sleep 77"));
+    }
+}
