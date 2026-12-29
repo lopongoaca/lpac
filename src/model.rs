@@ -78,6 +78,8 @@ pub struct State {
     /// su grupo, para volver a él.
     pub pinned: Vec<Id>,
     pub active: Option<Id>,
+    /// Sesiones de la última usada a la más antigua. Leer con `recents`.
+    pub recent: Vec<Id>,
     pub font_size: f32,
     pub sidebar: bool,
     pub sidebar_width: f32,
@@ -98,6 +100,7 @@ impl Default for State {
             order: vec![],
             pinned: vec![],
             active: None,
+            recent: vec![],
             font_size: 12.0,
             sidebar: true,
             sidebar_width: 190.0,
@@ -323,6 +326,31 @@ impl State {
     }
 
     /// Orden en que se ven las sesiones, con las de cada grupo en su sitio.
+    /// Sesiones a la vista en la barra, sin las de grupos cerrados.
+    pub fn visible_order(&self) -> Vec<Id> {
+        let hidden = |id: &Id| {
+            self.home(*id).is_some_and(|home| self.groups.iter().any(|g| g.id == home && g.collapsed))
+        };
+        self.visual_order().into_iter().filter(|id| !hidden(id)).collect()
+    }
+
+    /// Anota la sesión activa como la última usada. Devuelve si cambió algo.
+    pub fn note_recent(&mut self) -> bool {
+        let Some(active) = self.active.filter(|a| self.recent.first() != Some(a)) else { return false };
+        self.recent.retain(|id| *id != active && self.sessions.iter().any(|s| s.id == *id));
+        self.recent.insert(0, active);
+        true
+    }
+
+    /// Todas las sesiones, primero las usadas hace menos.
+    pub fn recents(&self) -> Vec<Id> {
+        let mut order = self.recent.clone();
+        order.retain(|id| self.session(*id).is_some());
+        let rest = self.visual_order().into_iter().filter(|id| !order.contains(id)).collect::<Vec<_>>();
+        order.extend(rest);
+        order
+    }
+
     pub fn visual_order(&self) -> Vec<Id> {
         let mut order = vec![];
         for id in self.top() {

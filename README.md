@@ -35,6 +35,8 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 | ⌘T / ⌘W | Nueva consola o nota / cerrarla |
 | ⇧⌘W | Cerrar sesión |
 | ⌘1…9, ⌃Tab, ⌥⌘← → | Cambiar de consola |
+| ⌃Q | Volver a la sesión anterior; con ⌃ sostenido, elegir entre las recientes |
+| ⌃1…9 | Ir a una sesión de la barra (⌃ sostenido muestra los números) |
 | ⌥⌘↑ ↓ | Cambiar de sesión |
 | ⌘R / ⇧⌘R | Renombrar consola / sesión |
 | ⇧⌘P | Buscar sesiones, consolas y texto dentro de las notas |

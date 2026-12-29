@@ -41,6 +41,19 @@ const SERVER_TAB: &str = "servidor";
 /// Con la consola quieta este tiempo, el servidor no arrancó.
 const GAVE_UP: Duration = Duration::from_secs(4);
 
+/// Con ⌃ sostenido este tiempo salen la lista de recientes o los números.
+const PEEK: Duration = Duration::from_millis(200);
+const HINTS: Duration = Duration::from_millis(400);
+
+/// Cambio de sesión con ⌃Q, que se decide al soltar ⌃.
+struct Switch {
+    order: Vec<Id>,
+    index: usize,
+    since: Instant,
+    /// Se pulsó más de una vez: hace falta ver la lista.
+    list: bool,
+}
+
 /// Servidor que se está levantando.
 struct Start {
     dir: PathBuf,
@@ -144,6 +157,9 @@ pub struct App {
     pending: Vec<Id>,
     files: Files,
     servers: Servers,
+    switch: Option<Switch>,
+    /// Desde cuándo está ⌃ sostenido, sin otra tecla.
+    control: Option<Instant>,
     starts: Vec<Start>,
     /// Lo que corría en cada consola la última vez que se miró.
     running: Vec<(Id, restore::Running)>,
@@ -227,6 +243,8 @@ impl App {
             hooks,
             pending,
             files: Files::default(),
+            switch: None,
+            control: None,
             starts: vec![],
             running: vec![],
             commands: HashMap::new(),
@@ -597,9 +615,20 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let mut pressed = Vec::new();
+        let mut quick = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|event| {
                 let Event::Key { key, pressed: true, modifiers: m, repeat, .. } = event else { return true };
+                let control = m.ctrl && !m.command && !m.alt;
+                if control && (*key == Key::Q || (!m.shift && digit(*key).is_some())) {
+                    if !repeat {
+                        quick.push((*key, m.shift));
+                    }
+                    return false;
+                }
+                if control && *key == Key::Escape && self.switch.take().is_some() {
+                    return false;
+                }
                 let app = (m.command && is_shortcut(*key, m.shift, m.alt)) || (m.ctrl && *key == Key::Tab);
                 if app {
                     pressed.push((*key, m.shift, m.alt, *repeat));
@@ -607,6 +636,7 @@ impl App {
                 !app
             });
         });
+        self.quick_switch(ctx, quick, actions);
         for (key, shift, alt, repeat) in pressed {
             let size = self.state.font_size;
             match (key, shift, alt) {
@@ -650,6 +680,96 @@ impl App {
                 },
             }
         }
+    }
+
+    /// ⌃Q brinca a la sesión anterior; con ⌃ sostenido sigue por las recientes.
+    /// ⌃1…9 va directo a una sesión de la barra.
+    fn quick_switch(&mut self, ctx: &egui::Context, keys: Vec<(Key, bool)>, actions: &mut Vec<Action>) {
+        for (key, back) in keys {
+            if let Some(n) = digit(key) {
+                self.switch = None;
+                if let Some(id) = self.state.visible_order().get(n - 1) {
+                    self.palette = None;
+                    actions.push(Action::Select(*id));
+                }
+                continue;
+            }
+            match &mut self.switch {
+                Some(s) => {
+                    let len = s.order.len();
+                    s.index = (s.index + if back { len - 1 } else { 1 }) % len;
+                    s.list = true;
+                },
+                None => {
+                    let order = self.state.recents();
+                    if order.len() > 1 {
+                        self.palette = None;
+                        // La primera es la que se está viendo.
+                        let index = if back { order.len() - 1 } else { 1 };
+                        self.switch = Some(Switch { order, index, since: Instant::now(), list: false });
+                    }
+                },
+            }
+        }
+
+        let (held, other) = ctx.input(|i| {
+            let m = i.modifiers;
+            let key = |e: &Event| matches!(e, Event::Key { pressed: true, .. });
+            (m.ctrl && !m.command && !m.alt, i.events.iter().any(key))
+        });
+        if !held {
+            self.control = None;
+            if let Some(s) = self.switch.take() {
+                actions.push(Action::Select(s.order[s.index]));
+            }
+            return;
+        }
+        // ⌃C y similares: los números estorbarían.
+        self.control = match self.control {
+            Some(_) if other => Some(Instant::now()),
+            None => Some(Instant::now()),
+            since => since,
+        };
+        let wait = |since: Instant, delay: Duration| delay.checked_sub(since.elapsed());
+        let next = [self.control.and_then(|c| wait(c, HINTS)), self.switch.as_ref().and_then(|s| wait(s.since, PEEK))];
+        if let Some(next) = next.into_iter().flatten().min() {
+            ctx.request_repaint_after(next + Duration::from_millis(5));
+        }
+    }
+
+    /// Lista de sesiones recientes mientras se elige con ⌃Q.
+    fn switcher(&self, ctx: &egui::Context) {
+        const SHOWN: usize = 9;
+        let Some(switch) = self.switch.as_ref().filter(|s| s.list || s.since.elapsed() >= PEEK) else { return };
+        let row = 28.0;
+        egui::Area::new(UiId::new("switcher"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 70.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::popup(ui.style()).inner_margin(8).corner_radius(10).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let first = (switch.index + 1).saturating_sub(SHOWN);
+                    for (i, id) in switch.order.iter().enumerate().skip(first).take(SHOWN) {
+                        let (rect, _) = ui.allocate_exact_size(vec2(320.0, row), Sense::hover());
+                        let Some(s) = self.state.session(*id) else { continue };
+                        let selected = i == switch.index;
+                        if selected {
+                            ui.painter().rect_filled(rect, 6, SELECTED);
+                        }
+                        let color = theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1;
+                        let dot = rect.left_center() + vec2(12.0, 0.0);
+                        ui.painter().rect_filled(Rect::from_center_size(dot, vec2(7.0, 7.0)), 2, color);
+                        let split = rect.left() + rect.width() * 0.65;
+                        let title = Rect::from_min_max(pos2(rect.left() + 24.0, rect.top()), pos2(split, rect.bottom()));
+                        clipped(ui, title, &s.title(), theme::ui(12.5), if selected { TEXT } else { TEXT_MID });
+                        if let Some(group) = self.state.groups.iter().find(|g| Some(g.id) == s.group) {
+                            let place = Rect::from_min_max(pos2(split + 8.0, rect.top()), rect.max - vec2(8.0, 0.0));
+                            clipped(ui, place, &group.name, theme::ui(11.0), TEXT_DIM);
+                        }
+                    }
+                });
+            });
     }
 
     fn set_font_size(&mut self, size: f32) {
@@ -1152,7 +1272,15 @@ impl App {
         let color = theme::SESSION_COLORS[session.color % theme::SESSION_COLORS.len()].1;
         let left = row.left() + indent;
         let dot = Rect::from_center_size(pos2(left + 12.0, row.center().y), vec2(7.0, 7.0));
-        if session.notes {
+        // Con ⌃ sostenido, el número que lleva a cada sesión.
+        let number = self
+            .control
+            .filter(|c| c.elapsed() >= HINTS && self.switch.is_none())
+            .and_then(|_| self.state.visible_order().iter().take(9).position(|s| *s == id));
+        if let Some(n) = number {
+            let font = theme::mono(12.0, true, false);
+            ui.painter().text(dot.center(), Align2::CENTER_CENTER, (n + 1).to_string(), font, color);
+        } else if session.notes {
             for (y, width) in [(-3.0, 8.0), (0.0, 8.0), (3.0, 5.0)] {
                 let x = dot.center().x - 4.0;
                 ui.painter().hline(x..=x + width, dot.center().y + y, Stroke::new(1.4, color));
@@ -1728,6 +1856,7 @@ impl App {
         self.poll_consoles(&ctx);
         self.watch_agents(&ctx);
         self.search(&ctx, &mut actions);
+        self.switcher(&ctx);
         self.confirm_dialog(&ctx);
         if !actions.is_empty() {
             ctx.request_repaint();
@@ -1735,6 +1864,7 @@ impl App {
         for action in actions {
             self.apply(action, &ctx);
         }
+        self.dirty |= self.state.note_recent();
         self.editor_windows(&ctx);
 
         let title = self.state.current().map_or("lpac".to_owned(), |s| s.title());
@@ -2471,6 +2601,52 @@ mod tests {
         r.key(Key::P, Modifiers::SHIFT);
         r.text("P-ok");
         r.wait("P", |r| r.app.palette.is_none() && r.screen().contains("P-ok"));
+    }
+
+    #[test]
+    fn quick_switch_between_sessions() {
+        let mut r = Rig::new("switch");
+        r.key(Key::N, Modifiers::COMMAND);
+        r.key(Key::N, Modifiers::COMMAND);
+        r.ready();
+        let ids = r.app.state.visual_order();
+        assert_eq!(r.app.state.active, Some(ids[2]));
+        let press = |r: &mut Rig, key, modifiers: Modifiers| {
+            for pressed in [true, false] {
+                let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                r.frame_with(vec![event], modifiers);
+            }
+        };
+        // Un toque va y vuelve entre las dos últimas.
+        for expected in [1, 2, 1, 2] {
+            r.key(Key::Q, Modifiers::CTRL);
+            assert_eq!(r.app.state.active, Some(ids[expected]));
+        }
+        // Sostenido avanza por las recientes, y solo cambia al soltar.
+        press(&mut r, Key::Q, Modifiers::CTRL);
+        press(&mut r, Key::Q, Modifiers::CTRL);
+        assert_eq!(r.app.state.active, Some(ids[2]));
+        r.frame(vec![]);
+        assert_eq!(r.app.state.active, Some(ids[0]));
+        assert_eq!(r.app.state.recents(), [ids[0], ids[2], ids[1]]);
+        // Escape lo cancela.
+        press(&mut r, Key::Q, Modifiers::CTRL);
+        press(&mut r, Key::Escape, Modifiers::CTRL);
+        r.frame(vec![]);
+        assert_eq!(r.app.state.active, Some(ids[0]));
+        // Directo por número; uno que no existe no hace nada.
+        r.key(Key::Num2, Modifiers::CTRL);
+        assert_eq!(r.app.state.active, Some(ids[1]));
+        r.key(Key::Num9, Modifiers::CTRL);
+        assert_eq!(r.app.state.active, Some(ids[1]));
+        // Una sesión cerrada sale de las recientes.
+        r.app.state.remove_session(ids[0]);
+        r.key(Key::Q, Modifiers::CTRL);
+        assert_eq!(r.app.state.active, Some(ids[2]));
+        // Los números cuentan solo lo que se ve.
+        let group = r.app.state.add_group("G".into(), ids[1]);
+        r.app.state.groups.iter_mut().find(|g| g.id == group).unwrap().collapsed = true;
+        assert_eq!(r.app.state.visible_order(), [ids[2]]);
     }
 
     #[test]
