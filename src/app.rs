@@ -117,6 +117,8 @@ enum Action {
     ToGroup(Id, Option<Id>),
     ToNewGroup(Id),
     ToggleGroup(Id),
+    /// Cierra (o abre) todos los grupos.
+    CollapseGroups(bool),
     RemoveGroup(Id),
     TogglePin(Id),
     Color(Id, usize),
@@ -544,6 +546,11 @@ impl App {
                 let id = self.state.add_group("Grupo nuevo".into(), session);
                 self.start_rename(Item::Group(id));
             },
+            Action::CollapseGroups(collapsed) => {
+                for g in &mut self.state.groups {
+                    g.collapsed = collapsed;
+                }
+            },
             Action::ToggleGroup(id) => {
                 if let Some(g) = self.state.groups.iter_mut().find(|g| g.id == id) {
                     g.collapsed = !g.collapsed;
@@ -922,6 +929,19 @@ impl App {
         if icon_button(ui, note, "new-notes", "Nueva sesión de notas (⇧⌘N)", note_icon) {
             actions.push(Action::NewNotes(None));
         }
+        // Con la barra muy angosta taparía el título; queda el clic derecho.
+        let all = note.translate(vec2(-24.0, 0.0));
+        if !self.state.groups.is_empty() && all.left() > head.left() + 70.0 {
+            let close = self.state.groups.iter().any(|g| !g.collapsed);
+            let (tip, icon): (_, fn(&Ui, Pos2, Stroke)) = if close {
+                ("Cerrar todos los grupos", collapse_icon)
+            } else {
+                ("Abrir todos los grupos", expand_icon)
+            };
+            if icon_button(ui, all, "all-groups", tip, icon) {
+                actions.push(Action::CollapseGroups(close));
+            }
+        }
 
         self.server_list(ui, actions);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1260,6 +1280,13 @@ impl App {
             }
             if ui.button("Nuevas notas aquí").clicked() {
                 actions.push(Action::NewNotes(Some(id)));
+            }
+            ui.separator();
+            if ui.button("Abrir todos los grupos").clicked() {
+                actions.push(Action::CollapseGroups(false));
+            }
+            if ui.button("Cerrar todos los grupos").clicked() {
+                actions.push(Action::CollapseGroups(true));
             }
             ui.separator();
             if ui.button("Desagrupar").clicked() {
@@ -1946,7 +1973,7 @@ pub fn clipped(ui: &Ui, rect: Rect, text: &str, font: egui::FontId, color: Color
     ui.painter().galley(pos2(rect.left(), y), galley, color);
 }
 
-fn icon_button(ui: &Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, tip: &str, draw: fn(&Ui, Pos2, Stroke)) -> bool {
+pub fn icon_button(ui: &Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, tip: &str, draw: fn(&Ui, Pos2, Stroke)) -> bool {
     let response = ui.interact(rect, ui.id().with(id), Sense::click());
     let hovered = response.hovered();
     if hovered {
@@ -2041,6 +2068,24 @@ fn folder_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
     let p = |x: f32, y: f32| c + vec2(x, y);
     let points = vec![p(-6.5, 5.0), p(-6.5, -4.5), p(-2.0, -4.5), p(-0.5, -2.5), p(6.5, -2.5), p(6.5, 5.0)];
     ui.painter().add(egui::Shape::closed_line(points, stroke));
+}
+
+/// Dos puntas que se acercan.
+pub fn collapse_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    points(ui, c, stroke, 1.5, 4.5);
+}
+
+/// Dos puntas que se alejan.
+pub fn expand_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    points(ui, c, stroke, 5.0, 2.0);
+}
+
+/// Puntas arriba y abajo: `tip` y `ends` son su distancia al centro.
+fn points(ui: &Ui, c: Pos2, stroke: Stroke, tip: f32, ends: f32) {
+    for side in [-1.0, 1.0] {
+        let line = vec![c + vec2(-3.0, side * ends), c + vec2(0.0, side * tip), c + vec2(3.0, side * ends)];
+        ui.painter().add(egui::Shape::line(line, stroke));
+    }
 }
 
 pub fn chevron_icon(ui: &Ui, c: Pos2, collapsed: bool) {
@@ -2641,6 +2686,26 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn all_groups_close_and_open() {
+        let mut r = Rig::new("all-groups");
+        r.key(Key::N, Modifiers::COMMAND);
+        r.ready();
+        let ids = r.app.state.visual_order();
+        for id in &ids {
+            r.app.state.add_group("G".into(), *id);
+        }
+        r.app.state.groups[0].collapsed = true;
+        r.frame(vec![]);
+        let button = pos2(190.0 - 20.0 - 72.0, BAR + HEAD / 2.0);
+        let closed = |r: &Rig| r.app.state.groups.iter().map(|g| g.collapsed).collect::<Vec<_>>();
+        // Con alguno abierto cierra todos; con todos cerrados los abre.
+        r.click(button);
+        assert_eq!(closed(&r), [true, true]);
+        r.click(button);
+        assert_eq!(closed(&r), [false, false]);
     }
 
     #[test]

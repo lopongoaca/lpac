@@ -25,6 +25,7 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 - **Notificaciones**: si un agente termina o te necesita en una pestaña que no estás viendo, avisa macOS; un clic abre esa pestaña. Solo funcionan desde la app empaquetada.
 - **Notas**: ⇧⌘N abre una sesión de notas. Cada pestaña es una nota dividida en bloques, y se guarda sola en `~/Library/Application Support/elepe-console/notas`. Al cerrar una nota con texto, su archivo pasa a `notas/cerradas`.
 - **Archivos**: ⇧⌘B muestra la carpeta de la consola activa. Doble clic abre el archivo en su propia ventana; ⌘S guarda y avisa si otro programa lo cambió mientras tanto.
+- **Abrir o cerrar todo**: los botones de puntas, sobre las sesiones y sobre los archivos. En los archivos no abre lo oculto ni lo generado (`node_modules`, `dist`…).
 - **Enlaces**: ⌘ + clic. **Archivos**: arrastrarlos pega su ruta.
 - **Punto turquesa**: una consola que no estás viendo tocó la campana.
 - Con programas que capturan el ratón, Shift + arrastrar selecciona texto.
