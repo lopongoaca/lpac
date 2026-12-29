@@ -230,6 +230,14 @@ impl State {
     }
 
     /// Quita una pestaña. La sesión se conserva aunque quede vacía.
+    /// Pestaña con nombre al final de la sesión, sin quitar de la vista la actual.
+    pub fn add_back_tab(&mut self, session: Id, cwd: PathBuf, name: &str) -> Option<Id> {
+        let id = self.new_id();
+        let tabs = &mut self.session_mut(session)?.tabs;
+        tabs.push(Tab { id, name: Some(name.into()), cwd, run: None, note: None });
+        Some(id)
+    }
+
     pub fn remove_tab(&mut self, tab: Id) {
         for s in &mut self.sessions {
             if let Some(i) = s.tabs.iter().position(|t| t.id == tab) {

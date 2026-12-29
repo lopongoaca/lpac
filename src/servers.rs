@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 
@@ -16,6 +16,7 @@ use crate::terminal::{parent_pid, process_cwd, process_path};
 /// Cada cuánto se revisa, con la ventana al frente y sin ella.
 const FRONT: Duration = Duration::from_secs(4);
 const BACK: Duration = Duration::from_secs(10);
+const HURRY: Duration = Duration::from_secs(1);
 /// De aquí en adelante los puertos los reparte el sistema: suelen ser internos.
 const EPHEMERAL: u16 = 49152;
 
@@ -35,13 +36,26 @@ impl Server {
     }
 }
 
+/// Proyecto abierto en la app que sabe levantar su servidor de desarrollo.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Project {
+    pub dir: PathBuf,
+    pub name: String,
+    pub command: String,
+}
+
 /// Lista al día, mantenida por un hilo aparte. Solo repinta si algo cambia.
 #[derive(Default)]
 pub struct Servers {
     list: Arc<Mutex<Vec<Server>>>,
     /// Proceso y puerto de los que se están deteniendo.
     stopping: Arc<Mutex<HashSet<(i32, u16)>>>,
+    /// Carpetas abiertas en la app y los proyectos que hay en ellas.
+    dirs: Arc<Mutex<Vec<PathBuf>>>,
+    projects: Arc<Mutex<Vec<Project>>>,
     front: Arc<AtomicBool>,
+    /// Hasta cuándo se revisa más seguido, porque algo está arrancando.
+    hurry: Arc<Mutex<Option<Instant>>>,
     poke: Option<Sender<()>>,
 }
 
@@ -50,6 +64,7 @@ impl Servers {
         let (tx, rx) = channel();
         let servers = Self { poke: Some(tx), ..Self::default() };
         let (list, front, ctx) = (servers.list.clone(), servers.front.clone(), ctx.clone());
+        let (dirs, projects, hurry) = (servers.dirs.clone(), servers.projects.clone(), servers.hurry.clone());
         std::thread::spawn(move || {
             loop {
                 let new = scan();
@@ -59,10 +74,20 @@ impl Servers {
                     *list = new;
                     changed
                 };
+                let open = dirs.lock().unwrap().clone();
+                let new = projects_in(&open);
+                let changed = {
+                    let mut projects = projects.lock().unwrap();
+                    let other = *projects != new;
+                    *projects = new;
+                    changed || other
+                };
                 if changed {
                     ctx.request_repaint();
                 }
-                let pause = if front.load(Ordering::Relaxed) { FRONT } else { BACK };
+                let pause = if hurry.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+                    HURRY
+                } else if front.load(Ordering::Relaxed) { FRONT } else { BACK };
                 if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(pause) {
                     return;
                 }
@@ -74,12 +99,45 @@ impl Servers {
     /// Al volver a la ventana se revisa de inmediato.
     pub fn set_front(&self, front: bool) {
         if front && !self.front.swap(front, Ordering::Relaxed) {
-            if let Some(poke) = &self.poke {
-                let _ = poke.send(());
-            }
+            self.poke();
         } else {
             self.front.store(front, Ordering::Relaxed);
         }
+    }
+
+    pub fn set_dirs(&self, new: Vec<PathBuf>) {
+        let mut dirs = self.dirs.lock().unwrap();
+        if *dirs != new {
+            *dirs = new;
+            self.poke();
+        }
+    }
+
+    /// Revisa cada segundo durante un rato.
+    pub fn hurry(&self, time: Duration) {
+        let now = Instant::now();
+        let before = self.hurry.lock().unwrap().replace(now + time);
+        if before.is_none_or(|until| until <= now) {
+            self.poke();
+        }
+    }
+
+    fn poke(&self) {
+        if let Some(poke) = &self.poke {
+            let _ = poke.send(());
+        }
+    }
+
+    /// Proyectos sin ningún servidor en marcha.
+    pub fn idle(&self) -> Vec<Project> {
+        let list = self.list.lock().unwrap();
+        let projects = self.projects.lock().unwrap();
+        projects.iter().filter(|p| !list.iter().any(|s| s.cwd.starts_with(&p.dir))).cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub fn set_projects(&self, projects: Vec<Project>) {
+        *self.projects.lock().unwrap() = projects;
     }
 
     pub fn is_stopping(&self, server: &Server) -> bool {
@@ -212,6 +270,54 @@ fn project(cwd: &Path) -> String {
     }
 }
 
+fn projects_in(dirs: &[PathBuf]) -> Vec<Project> {
+    let mut found: Vec<Project> = dirs.iter().filter_map(|dir| detect(dir)).collect();
+    found.sort_by(|a, b| (a.name.to_lowercase(), &a.dir).cmp(&(b.name.to_lowercase(), &b.dir)));
+    found.dedup_by(|b, a| a.dir == b.dir);
+    found
+}
+
+/// Busca desde la carpeta hacia arriba, sin salir del repositorio.
+fn detect(cwd: &Path) -> Option<Project> {
+    const SCRIPTS: [&str; 5] = ["dev", "develop", "start:dev", "start", "serve"];
+    let cwd = cwd.canonicalize().ok()?;
+    let home = dirs::home_dir();
+    let mut inside = vec![];
+    for dir in cwd.ancestors().take_while(|d| Some(*d) != home.as_deref()) {
+        inside.push(dir);
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    let read = |dir: &Path| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).ok()?).ok()
+    };
+    let (at, script) = inside.iter().enumerate().find_map(|(at, dir)| {
+        let package = read(dir)?;
+        SCRIPTS.iter().find(|s| package["scripts"][**s].is_string()).map(|script| (at, *script))
+    })?;
+    // En un monorepo, el gestor suele estar declarado en la raíz.
+    let manager = inside[at..].iter().find_map(|dir| manager(dir, read(dir))).unwrap_or("npm");
+    let dir = inside[at].to_path_buf();
+    Some(Project { name: project(&dir), command: format!("{manager} run {script}"), dir })
+}
+
+fn manager(dir: &Path, package: Option<serde_json::Value>) -> Option<&'static str> {
+    const LOCKS: [(&str, &str); 6] = [
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("package-lock.json", "npm"),
+        ("npm-shrinkwrap.json", "npm"),
+    ];
+    let declared = package.as_ref().and_then(|p| p["packageManager"].as_str()?.split('@').next());
+    ["pnpm", "yarn", "bun", "npm"]
+        .into_iter()
+        .find(|name| declared == Some(*name))
+        .or_else(|| LOCKS.iter().find(|(file, _)| dir.join(file).exists()).map(|(_, name)| *name))
+}
+
 /// Un puerto por fila. Los del sistema se omiten si el proyecto ya tiene otro.
 fn tidy(mut servers: Vec<Server>) -> Vec<Server> {
     servers.sort_by(|a, b| (a.port, &a.cwd, &a.family).cmp(&(b.port, &b.cwd, &b.family)));
@@ -241,6 +347,34 @@ mod tests {
         assert!(!ok("/u/.local/share/claude/versions/2.1.358", "/u/web", true));
         let ports = |list: Vec<Server>| tidy(list).iter().map(|s| s.port).collect::<Vec<_>>();
         assert_eq!(ports(vec![server(60000, "/a"), server(3000, "/a"), server(3000, "/a"), server(50000, "/b")]), [3000, 50000]);
+    }
+
+    #[test]
+    fn detects_projects() {
+        let root = std::env::temp_dir().join(format!("elepe-projects-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("package.json", r#"{"scripts":{"dev":"fuera del repo"}}"#);
+        write("mono/.git/HEAD", "");
+        write("mono/package.json", r#"{"packageManager":"pnpm@10.1.0","scripts":{"dev":"turbo"}}"#);
+        write("mono/web/package.json", r#"{"scripts":{"start":"x","dev":"astro dev"}}"#);
+        write("mono/web/src/a.js", "");
+        write("mono/lib/package.json", r#"{"scripts":{"build":"x"}}"#);
+        write("solo/.git/HEAD", "");
+        write("solo/package.json", r#"{"packageManager":"rm -rf;@1","scripts":{"start":"x"}}"#);
+        write("nada/.git/HEAD", "");
+        let found = |dir: &str| detect(&root.join(dir)).map(|p| (p.name, p.command));
+        let is = |name: &str, command: &str| Some((name.to_owned(), command.to_owned()));
+        assert_eq!(found("mono/web/src"), is("mono/web", "pnpm run dev"));
+        assert_eq!(found("mono/lib"), is("mono", "pnpm run dev"));
+        assert_eq!(found("solo"), is("solo", "npm run start"));
+        assert_eq!(found("nada"), None);
+        assert_eq!(projects_in(&[root.join("mono/web"), root.join("mono/web/src"), root.join("nada")]).len(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

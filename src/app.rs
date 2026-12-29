@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -14,12 +15,12 @@ use eframe::egui::{
 use crate::agent::Agent;
 use crate::editor::Editor;
 use crate::files::{self, Files};
-use crate::model::{Id, State, short_path};
+use crate::model::{Session, Id, State, short_path};
 use crate::notify::{self, Message, Notifier};
 use crate::notes::{self, Note};
 use crate::restore::{self, Hooks, Running};
 use crate::palette::{Entry, Outcome, Palette};
-use crate::servers::{self, Server, Servers};
+use crate::servers::{self, Project, Server, Servers};
 use crate::terminal::{Notice, Terminal};
 use crate::theme::{self, ACCENT, CHROME, HOVER, SELECTED, SURFACE, TEXT, TEXT_DIM, TEXT_MID};
 use crate::view::{self, View};
@@ -34,7 +35,26 @@ const LIGHTS_Y: f32 = 16.0;
 const BUTTON: f32 = 22.0;
 const SERVER: f32 = 22.0;
 /// Servidores a la vista antes de tener que desplazarse.
-const SERVERS: usize = 6;
+const SERVERS: usize = 8;
+/// Nombre de las pestañas donde se levantan servidores desde la lista.
+const SERVER_TAB: &str = "servidor";
+/// Con la consola quieta este tiempo, el servidor no arrancó.
+const GAVE_UP: Duration = Duration::from_secs(4);
+
+/// Servidor que se está levantando.
+struct Start {
+    dir: PathBuf,
+    tab: Id,
+    since: Instant,
+    /// Desde cuándo no corre nada en su consola.
+    quiet: Option<Instant>,
+}
+
+impl Start {
+    fn failed(&self) -> bool {
+        self.quiet.is_some_and(|q| q.elapsed() >= GAVE_UP)
+    }
+}
 /// Espacio de los botones de ventana de macOS.
 const LIGHTS: f32 = 78.0;
 
@@ -90,6 +110,7 @@ enum Action {
     Rename(Item),
     ToggleSidebar,
     ToggleServers,
+    StartServer(Project),
     AskStop(i32, u16),
     GoToTab(Id),
     ToggleFiles,
@@ -123,6 +144,11 @@ pub struct App {
     pending: Vec<Id>,
     files: Files,
     servers: Servers,
+    starts: Vec<Start>,
+    /// Lo que corría en cada consola la última vez que se miró.
+    running: Vec<(Id, restore::Running)>,
+    /// Comando que debe correr una consola al abrirse.
+    commands: HashMap<Id, String>,
     editors: Vec<(PathBuf, Arc<Mutex<Editor>>)>,
     palette: Option<Palette>,
     title: String,
@@ -201,6 +227,9 @@ impl App {
             hooks,
             pending,
             files: Files::default(),
+            starts: vec![],
+            running: vec![],
+            commands: HashMap::new(),
             // Las pruebas ponen su propia lista.
             servers: if cfg!(test) { Servers::default() } else { Servers::watch(ctx) },
             editors: Vec::new(),
@@ -513,6 +542,7 @@ impl App {
                     None => {},
                 }
             },
+            Action::StartServer(project) => self.start_server(project, ctx),
             Action::GoToTab(id) => self.open_tab(id, ctx),
             Action::ToggleFiles => {
                 self.state.files = !self.state.files;
@@ -791,10 +821,11 @@ impl App {
     /// Pie de la barra: qué servidores hay, en qué puerto y dónde.
     fn server_list(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let list = self.servers.list();
-        if list.is_empty() {
+        let idle = self.servers.idle();
+        if list.is_empty() && idle.is_empty() {
             return;
         }
-        let rows = if self.state.servers_collapsed { 0 } else { list.len().min(SERVERS) };
+        let rows = if self.state.servers_collapsed { 0 } else { (list.len() + idle.len()).min(SERVERS) };
         let height = 1.0 + HEAD + 4.0 + rows as f32 * SERVER + 6.0;
         Panel::bottom("servers")
             .frame(Frame::NONE.fill(CHROME))
@@ -820,9 +851,146 @@ impl App {
                         for server in &list {
                             self.server_row(ui, server, actions);
                         }
+                        for project in &idle {
+                            self.project_row(ui, project, actions);
+                        }
                     });
                 }
             });
+    }
+
+    /// Sesión donde está abierto un proyecto; si hay varias, la que se está viendo.
+    fn project_session(&self, dir: &Path) -> Option<&Session> {
+        let has = |s: &&Session, ok: &dyn Fn(&Path) -> bool| {
+            !s.notes && (s.tabs.iter().any(|t| ok(&t.cwd)) || ok(&s.cwd))
+        };
+        let within = |cwd: &Path| cwd.starts_with(dir);
+        let sessions = &self.state.sessions;
+        self.state.current().filter(|s| has(s, &within))
+            .or_else(|| sessions.iter().find(|s| has(s, &|cwd| cwd == dir)))
+            .or_else(|| sessions.iter().find(|s| has(s, &within)))
+    }
+
+    /// Levanta un proyecto en una pestaña de su sesión, sin cambiar lo que se ve.
+    fn start_server(&mut self, project: Project, ctx: &egui::Context) {
+        let Project { dir, command, .. } = project;
+        let session = match self.project_session(&dir).map(|s| s.id) {
+            Some(id) => id,
+            None => self.state.add_session(dir.clone(), None),
+        };
+        // La pestaña de la vez anterior sirve de nuevo.
+        let old = self.state.session(session).and_then(|s| {
+            s.tabs.iter().find(|t| t.name.as_deref() == Some(SERVER_TAB) && t.cwd == dir).map(|t| t.id)
+        });
+        let Some(tab) = old.or_else(|| self.state.add_back_tab(session, dir.clone(), SERVER_TAB)) else { return };
+        self.dirty = true;
+        match self.consoles.get(&tab) {
+            Some(c) if c.terminal.is_busy() => self.open_tab(tab, ctx),
+            // ⌃U borra lo que hubiera a medio escribir.
+            Some(c) => c.terminal.write(format!("\x15{command}\r")),
+            None => {
+                self.failed.remove(&tab);
+                self.commands.insert(tab, command);
+                let size = self.consoles.values().next().map_or((120, 32), |c| c.terminal.dimensions());
+                self.launch(tab, size, ctx);
+            },
+        }
+        self.starts.retain(|s| s.dir != dir);
+        self.starts.push(Start { dir, tab, since: Instant::now(), quiet: None });
+        ctx.request_repaint();
+    }
+
+    /// Sigue los servidores que se están levantando hasta que abren su puerto.
+    fn watch_starts(&mut self, ctx: &egui::Context) {
+        let mut dirs: Vec<PathBuf> = vec![];
+        for s in self.state.sessions.iter().filter(|s| !s.notes) {
+            for cwd in s.tabs.iter().map(|t| &t.cwd).chain([&s.cwd]) {
+                if !dirs.contains(cwd) {
+                    dirs.push(cwd.clone());
+                }
+            }
+        }
+        self.servers.set_dirs(dirs);
+        // Un programa que arranca o termina puede ser un servidor.
+        let running = self.state.sessions.iter().flat_map(|s| &s.tabs).filter_map(|t| Some((t.id, t.run.clone()?)));
+        let running: Vec<_> = running.collect();
+        if running != self.running {
+            self.running = running;
+            self.servers.hurry(Duration::from_secs(20));
+        }
+        if self.starts.is_empty() {
+            return;
+        }
+        let list = self.servers.list();
+        let mut starts = std::mem::take(&mut self.starts);
+        starts.retain(|start| {
+            self.state.sessions.iter().any(|s| s.tabs.iter().any(|t| t.id == start.tab))
+                && !list.iter().any(|s| s.cwd.starts_with(&start.dir))
+        });
+        for start in &mut starts {
+            let busy = self.consoles.get(&start.tab).is_some_and(|c| c.terminal.is_busy());
+            start.quiet = if busy { None } else { start.quiet.or(Some(Instant::now())) };
+        }
+        self.starts = starts;
+        let mut waiting = self.starts.iter().filter(|s| !s.failed()).peekable();
+        let any = waiting.peek().is_some();
+        // Algunos `dev` nunca abren un puerto: no hay que apurarse para siempre.
+        let recent = waiting.any(|s| s.since.elapsed() < Duration::from_secs(90));
+        if recent {
+            self.servers.hurry(Duration::from_secs(3));
+        }
+        if any {
+            ctx.request_repaint_after(Duration::from_millis(if recent { 500 } else { 5000 }));
+        }
+    }
+
+    /// Proyecto apagado, con su botón para levantarlo.
+    fn project_row(&self, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
+        let start = self.starts.iter().find(|s| s.dir == project.dir);
+        let failed = start.is_some_and(Start::failed);
+        let starting = start.is_some() && !failed;
+        let session = self.project_session(&project.dir);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), SERVER), Sense::click());
+        let row = rect.shrink2(vec2(8.0, 0.5));
+        if ui.rect_contains_pointer(rect) {
+            ui.painter().rect_filled(row, 6, HOVER);
+        }
+        // El cuadro de su sesión, vacío mientras está apagado.
+        let color = session.map_or(TEXT_DIM, |s| theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1);
+        let dot = Rect::from_center_size(pos2(row.left() + 12.0, row.center().y), vec2(6.0, 6.0));
+        ui.painter().rect_stroke(dot, 2, Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Middle);
+        let end = row.right() - if starting { 8.0 } else { 28.0 };
+        let label = Rect::from_min_max(pos2(row.left() + 23.0, row.top()), pos2(end, row.bottom()));
+        let (text, ink) = match start {
+            Some(_) if failed => (format!("{} · no arrancó", project.name), theme::SESSION_COLORS[5].1),
+            Some(_) => (format!("{} · iniciando…", project.name), TEXT_MID),
+            None => (project.name.clone(), TEXT_DIM),
+        };
+        clipped(ui, label, &text, theme::ui(11.5), ink);
+        if !starting {
+            let button = Rect::from_center_size(pos2(row.right() - 14.0, row.center().y), vec2(18.0, 18.0));
+            if icon_button(ui, button, ("start", &project.dir), "Iniciar", play_icon) {
+                actions.push(Action::StartServer(project.clone()));
+            }
+        }
+        let state = if failed { "No arrancó: clic para ver el error" } else if starting { "Iniciando" } else { "Apagado" };
+        let response = response.on_hover_text(format!("{state}\n{}\n{}", short_path(&project.dir), project.command));
+        let place = start.map(|s| s.tab).or_else(|| session.and_then(|s| Some(s.tabs.get(s.active)?.id)));
+        if response.clicked()
+            && let Some(tab) = place
+        {
+            actions.push(Action::GoToTab(tab));
+        }
+        response.context_menu(|ui| {
+            if !starting && ui.button("Iniciar").clicked() {
+                actions.push(Action::StartServer(project.clone()));
+            }
+            if let Some(tab) = place
+                && ui.button("Ir a su consola").clicked()
+            {
+                actions.push(Action::GoToTab(tab));
+            }
+        });
     }
 
     fn server(&self, pid: i32, port: u16) -> Option<Server> {
@@ -1263,7 +1431,8 @@ impl App {
     /// Abre el shell de una pestaña, con el programa que tenía al cerrar.
     fn launch(&mut self, id: Id, size: (usize, usize), ctx: &egui::Context) {
         let Some(tab) = self.state.sessions.iter().flat_map(|s| &s.tabs).find(|t| t.id == id) else { return };
-        let resume = tab.run.as_ref().and_then(restore::plan);
+        let command = self.commands.remove(&id).map(|line| restore::Resume { line, go: true });
+        let resume = command.or_else(|| tab.run.as_ref().and_then(restore::plan));
         // El permiso pudo concederse después de arrancar.
         self.hooks.quiet = self.notifier.as_ref().is_some_and(Notifier::allowed);
         match Terminal::spawn(id, &tab.cwd, ctx, self.notices.0.clone(), &self.hooks, resume, size) {
@@ -1484,6 +1653,7 @@ impl App {
         }
 
         self.servers.set_front(ctx.input(|i| i.focused));
+        self.watch_starts(&ctx);
         let mut actions = Vec::new();
         if self.confirm.is_none() {
             self.shortcuts(&ctx, &mut actions);
@@ -1686,6 +1856,12 @@ fn agent_icon(ui: &Ui, c: Pos2, agent: Agent, id: impl std::hash::Hash + std::fm
     };
     let area = Rect::from_center_size(c, vec2(14.0, 14.0));
     ui.interact(area, ui.id().with(id), Sense::hover()).on_hover_text(tip);
+}
+
+fn play_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let p = |x: f32, y: f32| c + vec2(x, y);
+    let points = vec![p(-2.5, -4.0), p(4.0, 0.0), p(-2.5, 4.0)];
+    ui.painter().add(egui::Shape::convex_polygon(points, stroke.color, Stroke::NONE));
 }
 
 fn stop_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
@@ -2194,6 +2370,50 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "no se detuvo");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn starting_servers() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let find = |port| servers::find().into_iter().find(|s| s.port == port);
+        let mut r = Rig::new("start");
+        r.ready();
+        let first = r.app.current_tab().unwrap();
+        let dir = r.app.state.current().unwrap().tabs[0].cwd.canonicalize().unwrap();
+        let project = |command: String| Project { dir: dir.clone(), name: "web".into(), command };
+        let play = pos2(182.0 - 14.0, 760.0 - 6.0 - SERVER / 2.0);
+
+        // Uno que falla lo dice, y el clic lleva a su consola.
+        r.app.servers.set_projects(vec![project("false".into())]);
+        r.frame(vec![]);
+        r.click(play);
+        r.frame(vec![]);
+        assert_eq!(r.app.current_tab(), Some(first));
+        let tab = r.app.starts[0].tab;
+        assert!(!r.app.starts[0].failed());
+        r.wait("aviso de fallo", |r| r.app.starts[0].failed());
+        r.click(play - vec2(80.0, 0.0));
+        assert_eq!(r.app.current_tab(), Some(tab));
+
+        // Al reintentar usa la misma pestaña, y al abrir el puerto queda en marcha.
+        r.app.servers.set_projects(vec![project(format!("nc -lk 127.0.0.1 {port}"))]);
+        r.frame(vec![]);
+        r.click(play);
+        r.wait("servidor", |_| find(port).is_some());
+        assert_eq!(r.app.starts[0].tab, tab);
+        assert_eq!(r.app.state.current().unwrap().tabs.len(), 2);
+        let server = find(port).unwrap();
+        assert_eq!(r.app.server_tab(&server), Some(tab));
+        r.app.servers.set(vec![server]);
+        r.frame(vec![]);
+        assert!(r.app.starts.is_empty() && r.app.servers.idle().is_empty());
+
+        // Al detenerlo vuelve a salir apagado.
+        r.frame(vec![]);
+        r.click(play - vec2(20.0, 0.0));
+        r.wait("detenido", |_| find(port).is_none());
+        r.app.servers.set(vec![]);
+        assert_eq!(r.app.servers.idle().len(), 1);
     }
 
     #[test]

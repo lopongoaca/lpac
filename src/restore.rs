@@ -166,7 +166,7 @@ fn is_safe(line: &str) -> bool {
     let words: Vec<&str> = line.split_whitespace().skip_while(|w| is_assignment(w)).collect();
     let Some((program, args)) = words.split_first() else { return false };
     let program = program.rsplit('/').next().unwrap_or(program);
-    const SCRIPTS: [&str; 6] = ["dev", "start", "serve", "watch", "preview", "storybook"];
+    const SCRIPTS: [&str; 7] = ["dev", "develop", "start", "serve", "watch", "preview", "storybook"];
     let script = |name: &str| SCRIPTS.contains(&name.split(':').next().unwrap_or(name));
     let first = args.first().copied().unwrap_or("");
     match program {
