@@ -21,6 +21,7 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 - **Agentes de IA**: un arco que gira indica que un agente trabaja; un punto naranja, que espera tu respuesta. Con Claude Code y Codex se lee de lo que ellos informan; con opencode se deduce de su actividad.
 - **Servidores**: abajo a la izquierda salen los que están corriendo, con su puerto y proyecto. Clic lleva a su consola, la flecha lo abre en el navegador y el cuadro lo detiene. Un aro en vez del color indica que se levantó fuera de la app; ahí el clic abre el navegador y detenerlo pide confirmación.
 - **Proyectos apagados**: bajo los servidores salen los proyectos abiertos que tienen un script de desarrollo en su `package.json`. ▶ lo levanta en una pestaña «servidor» de su sesión.
+- **lazygit**: avisa igual que un agente cuando pide una contraseña, falla o abre el editor del commit mientras miras otra cosa. Se reconoce por lo que muestra en pantalla.
 - **Notificaciones**: si un agente termina o te necesita en una pestaña que no estás viendo, avisa macOS; un clic abre esa pestaña. Solo funcionan desde la app empaquetada.
 - **Notas**: ⇧⌘N abre una sesión de notas. Cada pestaña es una nota dividida en bloques, y se guarda sola en `~/Library/Application Support/elepe-console/notas`. Al cerrar una nota con texto, su archivo pasa a `notas/cerradas`.
 - **Archivos**: ⇧⌘B muestra la carpeta de la consola activa. Doble clic abre el archivo en su propia ventana; ⌘S guarda y avisa si otro programa lo cambió mientras tanto.
@@ -62,7 +63,7 @@ En las notas, los atajos de bloques son los de Heynote:
 - `view.rs`, `glyphs.rs`: dibujo de la rejilla, teclado, ratón y selección.
 - `app.rs`: barra lateral, pestañas, atajos y diálogos (egui + OpenGL).
 - `files.rs`, `editor.rs`, `palette.rs`: explorador, ventanas de edición y buscador.
-- `agent.rs`: estado de los agentes de IA.
+- `agent.rs`, `lazygit.rs`: estado de los agentes de IA y de lazygit.
 - `servers.rs`: servidores en marcha, consultados con `lsof` en un hilo aparte.
 - `menu.rs`: menú de la app y «Acerca de».
 - `notify.rs`: notificaciones de macOS.
