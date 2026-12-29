@@ -1,14 +1,16 @@
-# elepe console
+# lpac
 
 Terminal ligera para macOS, en Rust: sesiones en la barra lateral, que se agrupan y renombran, y varias consolas en pestañas por sesión.
 
 ```sh
-./scripts/bundle.sh          # arma dist/elepe console.app
+./scripts/bundle.sh          # arma dist/lpac.app
 cargo run --release          # o directo, sin empaquetar
 cargo test                   # incluye la app completa sin ventana, con shells reales
 ```
 
 `bundle.sh` firma con el certificado *Developer ID Application* del llavero, para que macOS conserve los permisos entre versiones. `ELEPE_SIGN` permite elegir otro.
+
+La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-console`) y la carpeta de datos conservan ese nombre para no perder permisos, sesiones ni notas.
 
 ## Uso
 
@@ -57,6 +59,7 @@ En las notas, los atajos de bloques son los de Heynote:
 - `app.rs`: barra lateral, pestañas, atajos y diálogos (egui + OpenGL).
 - `files.rs`, `editor.rs`, `palette.rs`: explorador, ventanas de edición y buscador.
 - `agent.rs`: estado de los agentes de IA.
+- `menu.rs`: menú de la app y «Acerca de».
 - `notify.rs`: notificaciones de macOS.
 - `notes.rs`: notas por bloques.
 - `model.rs`: sesiones y grupos, guardados en `~/Library/Application Support/elepe-console/state.json`.

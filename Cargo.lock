@@ -558,26 +558,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "elepe-console"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "block2 0.6.2",
- "dirs",
- "eframe",
- "libc",
- "memmap2",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-user-notifications 0.3.2",
- "rfd",
- "serde",
- "serde_json",
- "winit",
-]
-
-[[package]]
 name = "emath"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1257,6 +1237,26 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lpac"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "block2 0.6.2",
+ "dirs",
+ "eframe",
+ "libc",
+ "memmap2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
+ "rfd",
+ "serde",
+ "serde_json",
+ "winit",
+]
 
 [[package]]
 name = "memchr"

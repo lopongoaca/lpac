@@ -4,6 +4,8 @@ mod editor;
 mod files;
 mod glyphs;
 mod keys;
+#[cfg(target_os = "macos")]
+mod menu;
 mod model;
 mod notes;
 mod notify;
@@ -31,12 +33,13 @@ fn main() -> eframe::Result {
 
     // `ELEPE_STATE` permite usar otro archivo (pruebas, perfiles).
     let path = std::env::var_os("ELEPE_STATE").map(PathBuf::from).unwrap_or_else(|| {
+        // Conserva el nombre original de la app, para no perder lo guardado.
         dirs::config_dir().unwrap_or_default().join("elepe-console/state.json")
     });
     let state = model::State::load(&path);
 
     let viewport = ViewportBuilder::default()
-        .with_title("elepe console")
+        .with_title("lpac")
         .with_app_id("com.lopongoaca.elepe-console")
         .with_inner_size(state.window)
         .with_min_inner_size(vec2(520.0, 320.0))
@@ -47,7 +50,7 @@ fn main() -> eframe::Result {
         .with_icon(eframe::egui::IconData::default());
     let options = eframe::NativeOptions {
         viewport,
-        // El menú de winit cierra con ⌘Q sin preguntar; lo manejamos nosotros.
+        // El menú de winit cierra con ⌘Q sin preguntar; el nuestro está en `menu.rs`.
         #[cfg(target_os = "macos")]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
@@ -55,7 +58,7 @@ fn main() -> eframe::Result {
         })),
         ..Default::default()
     };
-    eframe::run_native("elepe-console", options, Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, state, path)))))
+    eframe::run_native("lpac", options, Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, state, path)))))
 }
 
 /// Mantener una tecla la repite, en vez de abrir el menú de acentos.

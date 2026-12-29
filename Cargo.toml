@@ -1,8 +1,8 @@
 [package]
-name = "elepe-console"
+name = "lpac"
 version = "0.1.0"
 edition = "2024"
-description = "Terminal ligera con sesiones, grupos y pestañas"
+description = "Consola ligera con sesiones, notas y agentes de IA"
 
 [dependencies]
 alacritty_terminal = "0.26.0"
@@ -18,7 +18,7 @@ winit = { version = "0.30.13", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSUserDefaults", "NSDictionary", "NSString", "NSValue"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 

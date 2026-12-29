@@ -1,4 +1,4 @@
-# Generado por elepe console. zsh lo lee en lugar de tu .zshenv: devuelve todo a
+# Generado por lpac. zsh lo lee en lugar de tu .zshenv: devuelve todo a
 # su sitio, carga el tuyo y luego anota qué comando corre en esta consola.
 if [[ -n "${ELEPE_ZDOTDIR+x}" ]]; then
   export ZDOTDIR="$ELEPE_ZDOTDIR"

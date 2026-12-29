@@ -116,6 +116,8 @@ pub struct App {
     palette: Option<Palette>,
     title: String,
     notifier: Option<Notifier>,
+    #[cfg(target_os = "macos")]
+    _menu: Option<crate::menu::Menu>,
     /// Agentes que estaban trabajando, y cuándo dar por cierto que pararon.
     working: HashMap<Id, Option<f64>>,
     /// Pestañas con una notificación a la vista.
@@ -152,6 +154,14 @@ impl App {
             let _ = clicks.send((tab, Notice::Open));
             repaint.request_repaint();
         });
+        #[cfg(target_os = "macos")]
+        let menu = {
+            let (quit, repaint) = (notices.0.clone(), ctx.clone());
+            crate::menu::install(move || {
+                let _ = quit.send((0, Notice::Quit));
+                repaint.request_repaint();
+            })
+        };
         hooks.quiet = notifier.as_ref().is_some_and(Notifier::allowed);
         let auto = |run: &Running| restore::plan(run).is_some_and(|r| r.go);
         let pending = state
@@ -184,6 +194,8 @@ impl App {
             palette: None,
             title: String::new(),
             notifier,
+            #[cfg(target_os = "macos")]
+            _menu: menu,
             working: HashMap::new(),
             notified: HashSet::new(),
             #[cfg(test)]
@@ -258,6 +270,7 @@ impl App {
                 },
                 Notice::Copy(text) => ctx.copy_text(text),
                 Notice::Open => self.open_tab(id, ctx),
+                Notice::Quit => self.ask_close(Close::App, ctx),
                 Notice::Exit => {
                     if self.consoles.contains_key(&id) {
                         self.close_tab(id);
@@ -1235,7 +1248,7 @@ impl App {
             Close::Tab(_) if written > 0 => "¿Cerrar esta nota?",
             Close::Tab(_) => "¿Cerrar esta consola?",
             Close::Session(_) => "¿Cerrar esta sesión?",
-            Close::App => "¿Salir de elepe console?",
+            Close::App => "¿Salir de lpac?",
         };
         let mut detail = match count {
             0 => String::new(),
@@ -1371,7 +1384,7 @@ impl App {
         }
         self.editor_windows(&ctx);
 
-        let title = self.state.current().map_or("elepe console".to_owned(), |s| s.title());
+        let title = self.state.current().map_or("lpac".to_owned(), |s| s.title());
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1718,6 +1731,11 @@ mod tests {
         assert!(r.app.confirm.is_some() && r.tabs() == 1);
         r.key(Key::Escape, Modifiers::NONE);
         assert!(r.app.confirm.is_none() && r.tabs() == 1);
+        // «Salir» del menú también pregunta.
+        r.app.notices.0.send((0, Notice::Quit)).unwrap();
+        r.frame(vec![]);
+        assert!(r.app.confirm == Some(Close::App) && !r.app.quitting);
+        r.key(Key::Escape, Modifiers::NONE);
         r.key(Key::W, Modifiers::COMMAND);
         r.key(Key::Enter, Modifiers::NONE);
         assert!(r.app.confirm.is_none() && r.tabs() == 0);

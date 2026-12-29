@@ -38,6 +38,8 @@ pub enum Notice {
     Copy(String),
     /// Clic en la notificación de esta pestaña.
     Open,
+    /// «Salir» en el menú de la app; no depende de la consola.
+    Quit,
     Exit,
 }
 
@@ -181,7 +183,7 @@ impl Terminal {
         let mut env = HashMap::from([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
-            ("TERM_PROGRAM".to_owned(), "elepe-console".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "lpac".to_owned()),
             ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
         ]);
         if hooks.quiet {

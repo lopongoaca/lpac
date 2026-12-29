@@ -1,0 +1,67 @@
+//! Menú de la app en la barra de macOS.
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_foundation::NSString;
+
+type OnQuit = Box<dyn Fn()>;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = OnQuit]
+    struct Target;
+
+    unsafe impl NSObjectProtocol for Target {}
+
+    impl Target {
+        /// En vez de `terminate:`, que cerraría sin preguntar por lo que corre.
+        #[unsafe(method(quitApp:))]
+        fn quit(&self, _sender: Option<&AnyObject>) {
+            // La pregunta sale en la ventana: tiene que estar a la vista.
+            let app = NSApplication::sharedApplication(self.mtm());
+            app.unhide(None);
+            for window in app.windows().iter().filter(|w| w.isMiniaturized()) {
+                window.deminiaturize(None);
+            }
+            (self.ivars())();
+        }
+    }
+);
+
+/// Lo mantiene vivo quien lo recibe: el menú no retiene su destino.
+pub struct Menu {
+    _target: Retained<Target>,
+}
+
+/// `None` fuera del hilo principal, como en las pruebas.
+pub fn install(on_quit: impl Fn() + 'static) -> Option<Menu> {
+    let mtm = MainThreadMarker::new()?;
+    let target = Target::alloc(mtm).set_ivars(Box::new(on_quit) as OnQuit);
+    let target: Retained<Target> = unsafe { msg_send![super(target), init] };
+
+    let menu = NSMenu::new(mtm);
+    let add = |title: &str, action, key: &str| unsafe {
+        menu.addItemWithTitle_action_keyEquivalent(&NSString::from_str(title), Some(action), &NSString::from_str(key))
+    };
+    let separate = || menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // El panel toma icono, nombre, versión y créditos del paquete.
+    add("Acerca de lpac", sel!(orderFrontStandardAboutPanel:), "");
+    separate();
+    add("Ocultar lpac", sel!(hide:), "h");
+    add("Ocultar otras", sel!(hideOtherApplications:), "h")
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    add("Mostrar todas", sel!(unhideAllApplications:), "");
+    separate();
+    let quit = add("Salir de lpac", sel!(quitApp:), "q");
+    unsafe { quit.setTarget(Some(&target)) };
+
+    let bar = NSMenu::new(mtm);
+    let item = NSMenuItem::new(mtm);
+    item.setSubmenu(Some(&menu));
+    bar.addItem(&item);
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
+    Some(Menu { _target: target })
+}
