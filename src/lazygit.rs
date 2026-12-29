@@ -1,121 +1,75 @@
-//! Saber si lazygit trabaja o necesita a la persona. No avisa de nada: se
-//! reconoce por su pantalla y por los programas que lanza.
-
-#[derive(Clone, PartialEq, Debug)]
-pub enum Look {
-    Idle,
-    Working,
-    /// Hay algo por responder, y qué es.
-    Needs(String),
-}
+//! Saber cuándo un comando que lazygit lanza en la terminal, como redactar el
+//! mensaje del commit, terminó y toca revisarlo. Lo demás que haga lazygit
+//! (refrescar, traer cambios, subir) no interesa.
 
 const EDITORS: [&str; 11] =
     ["vi", "vim", "nvim", "nano", "pico", "hx", "helix", "emacs", "micro", "kak", "joe"];
 
-/// `tui`: lazygit está dibujando su interfaz. Al lanzar un comando en la
-/// terminal la suspende. `children`: programas que tiene en marcha.
-pub fn look(lines: &[String], tui: bool, children: &[String]) -> Look {
-    if children.iter().any(|c| EDITORS.contains(&c.as_str())) {
-        let commit = lines.iter().any(|l| l.contains("COMMIT_EDITMSG"));
-        return Look::Needs(if commit { "El mensaje del commit espera tu revisión" } else { "Hay un editor abierto" }.into());
-    }
-    if !tui {
-        return if children.is_empty() {
-            Look::Needs("El comando terminó: Enter para volver".into())
-        } else {
-            Look::Working
-        };
-    }
-    match popup(lines) {
-        Some((title, body)) => Look::Needs(describe(&title, &body)),
-        None if lines.iter().any(|l| spins(l)) => Look::Working,
-        None => Look::Idle,
-    }
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct Lazygit {
+    /// Ya mostró su interfaz: antes de eso solo está arrancando.
+    started: bool,
+    /// El comando ya abrió el editor: lo que siga lo está haciendo la persona.
+    edited: bool,
+    pub working: bool,
+    /// Lo que hay por revisar.
+    pub need: Option<&'static str>,
 }
 
-fn describe(title: &str, body: &str) -> String {
-    match title {
-        "Username" => "Pide tu usuario de git".into(),
-        "Password" => "Pide tu contraseña de git".into(),
-        t if t.starts_with("Passphrase") => "Pide la clave de tu llave SSH".into(),
-        t if t.starts_with("PIN") => "Pide el PIN de tu llave SSH".into(),
-        t if t.starts_with("Token") || t.starts_with("2FA") => "Pide un código de verificación".into(),
-        _ if body.is_empty() => title.into(),
-        _ => format!("{title}: {body}"),
-    }
-}
-
-/// El indicador de «Pushing ∙∙●».
-fn spins(line: &str) -> bool {
-    let chars: Vec<char> = line.chars().collect();
-    chars.windows(3).any(|w| w.contains(&'●') && w.iter().filter(|c| **c == '∙').count() == 2)
-}
-
-/// Título y texto de la ventana flotante. A diferencia de los paneles, no
-/// empieza pegada al borde ni a otro panel, y la última fila dice cómo cerrarla.
-fn popup(lines: &[String]) -> Option<(String, String)> {
-    let last = lines.iter().rev().find(|l| !l.trim().is_empty())?;
-    if !last.contains("<esc>") && !last.contains("<enter>") {
-        return None;
-    }
-    let rows: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
-    for (y, row) in rows.iter().enumerate() {
-        for x in 1..row.len() {
-            let corner = matches!(row[x], '╭' | '┌') && row.get(x + 1) == Some(&'─');
-            let side = |y: usize| rows.get(y).and_then(|r| r.get(x)) == Some(&'│');
-            if !corner || !matches!(row[x - 1], ' ' | '─') || !side(y + 1) {
-                continue;
-            }
-            let Some(width) = row[x..].iter().position(|c| matches!(c, '╮' | '┐')) else { continue };
-            let title: String = row[x + 1..x + width].iter().collect();
-            let body: Vec<String> = (y + 1..)
-                .take_while(|y| side(*y))
-                .map(|y| rows[y].iter().skip(x + 1).take(width - 1).collect::<String>().trim().to_owned())
-                .filter(|l| !l.is_empty())
-                .collect();
-            return Some((title.trim_matches(['─', ' ']).to_owned(), body.join(" ")));
+impl Lazygit {
+    /// `tui`: está dibujando su interfaz, que suspende mientras corre un
+    /// comando en la terminal. `children`: programas que tiene en marcha.
+    pub fn next(&self, tui: bool, children: &[String]) -> Self {
+        let editor = children.iter().any(|c| EDITORS.contains(&c.as_str()));
+        let started = self.started || tui;
+        // Solo cuenta lo que llega después de haberlo visto trabajar.
+        let after = self.working || self.need.is_some();
+        if !started || (tui && !editor) {
+            return Self { started, ..Self::default() };
         }
+        let need = match (editor, children.is_empty()) {
+            (true, _) => Some("El mensaje del commit está listo para revisar"),
+            (_, true) if !self.edited => Some("El comando terminó sin abrir el editor"),
+            _ => None,
+        };
+        let edited = self.edited || editor;
+        Self { started, edited, working: !editor && !children.is_empty() && !edited, need: need.filter(|_| after) }
     }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn lines(text: &str) -> Vec<String> {
-        text.lines().map(str::to_owned).collect()
+    /// Recorre los pasos y dice, en cada uno, si trabaja y si pide algo.
+    fn walk(steps: &[(bool, &[&str])]) -> Vec<(bool, bool)> {
+        let mut now = Lazygit::default();
+        let mut seen = vec![];
+        for (tui, children) in steps {
+            now = now.next(*tui, &children.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+            seen.push((now.working, now.need.is_some()));
+        }
+        seen
     }
 
     #[test]
-    fn reads_the_screen() {
-        // Tomado de lazygit 0.66.
-        let screen = |middle: &str, foot: &str| {
-            lines(&format!(
-                "╭─[3]─Local branches────────╮╭─[0]─Diff──────────────────╮\n{middle}\n│                           │╭─Command log───────────────╮\n│                           ││  git push                 │\n╰───────────────────────────╯╰───────────────────────────╯\n{foot}"
-            ))
-        };
-        let normal = "Commit: c | Stash: s | Keybindings: ?";
-        let prompt = "Confirm: <enter> | Close/Cancel: <esc>";
-        assert_eq!(look(&screen("│  * main ↑1                ││                           │", normal), true, &[]), Look::Idle);
-        assert_eq!(look(&screen("│  * main Pushing ∙●∙       ││                           │", normal), true, &[]), Look::Working);
-        let popup = |title: &str, body: &str| {
-            format!("│              ╭─{title:─<30}╮              │\n│              │{body:<31}│              │\n│              ╰───────────────────────────────╯              │")
-        };
-        let needs = |text: &str| Look::Needs(text.into());
-        assert_eq!(look(&screen(&popup("Username", ""), prompt), true, &[]), needs("Pide tu usuario de git"));
-        assert_eq!(look(&screen(&popup("Error", "failed to push"), prompt), true, &[]), needs("Error: failed to push"));
-        // Un recuadro dentro de un diff no cuenta.
-        assert_eq!(look(&screen(&popup("Hola", "x"), normal), true, &[]), Look::Idle);
-        assert_eq!(look(&screen("│                           ││                           │", prompt), true, &[]), Look::Idle);
-    }
-
-    #[test]
-    fn reads_what_it_runs() {
-        let run = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert_eq!(look(&[], false, &run(&["zsh", "claude"])), Look::Working);
-        assert!(matches!(look(&[], false, &[]), Look::Needs(_)));
-        let commit = lines("mensaje\n\".git/COMMIT_EDITMSG\" 12L");
-        assert_eq!(look(&commit, true, &run(&["zsh", "git", "vi"])), Look::Needs("El mensaje del commit espera tu revisión".into()));
+    fn only_cares_about_commands_in_the_terminal() {
+        let (idle, working, needs) = ((false, false), (true, false), (false, true));
+        // Arrancar, refrescar, traer cambios y subir no son nada.
+        assert_eq!(walk(&[(false, &["git"]), (true, &[]), (true, &["git"]), (true, &["git", "ssh"]), (true, &[])]), [idle; 5]);
+        // Redactar, revisar en el editor, guardar y volver.
+        let draft: &[(bool, &[&str])] = &[
+            (true, &[]),
+            (false, &["zsh", "claude"]),
+            (true, &["zsh", "git", "vi"]),
+            (false, &["zsh", "git"]),
+            (false, &[]),
+            (true, &[]),
+        ];
+        assert_eq!(walk(draft), [idle, working, needs, idle, idle, idle]);
+        // Si la redacción falla, el editor no llega a abrirse.
+        assert_eq!(walk(&[(true, &[]), (false, &["zsh"]), (false, &[]), (true, &[])]), [idle, working, needs, idle]);
+        // Un archivo que la persona abre a editar no es un aviso.
+        assert_eq!(walk(&[(true, &[]), (true, &["vi"]), (true, &[])]), [idle; 3]);
     }
 }

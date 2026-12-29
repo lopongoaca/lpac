@@ -172,8 +172,6 @@ pub struct App {
     #[cfg(target_os = "macos")]
     _menu: Option<crate::menu::Menu>,
     /// Agentes que estaban trabajando, y cuándo dar por cierto que pararon.
-    /// Pestañas de lazygit que ya se sabe que esperan algo.
-    asked: HashSet<Id>,
     working: HashMap<Id, Option<f64>>,
     /// Pestañas con una notificación a la vista.
     notified: HashSet<Id>,
@@ -258,7 +256,6 @@ impl App {
             notifier,
             #[cfg(target_os = "macos")]
             _menu: menu,
-            asked: HashSet::new(),
             working: HashMap::new(),
             notified: HashSet::new(),
             #[cfg(test)]
@@ -374,12 +371,6 @@ impl App {
         self.working.retain(|id, _| self.consoles.contains_key(id));
         for (&id, console) in &self.consoles {
             let agent = console.terminal.agent();
-            // Lazygit puede pedir algo sin que se le haya visto trabajar.
-            if console.terminal.need().is_none() {
-                self.asked.remove(&id);
-            } else if self.asked.insert(id) {
-                self.working.entry(id).or_insert(None);
-            }
             if agent == Some(Agent::Working) {
                 self.working.insert(id, None);
             } else if let Some(due) = self.working.get_mut(&id) {
@@ -406,11 +397,9 @@ impl App {
         };
         let lazygit = self.consoles.get(&id).is_some_and(|c| c.terminal.is_lazygit());
         if lazygit && !waiting {
-            // Un push que salió bien no te necesita: basta con el punto.
-            self.alerts.insert(id);
             return;
         }
-        let need = self.consoles.get(&id).and_then(|c| c.terminal.need()).map(notify::summary);
+        let need = self.consoles.get(&id).and_then(|c| c.terminal.need()).map(str::to_owned);
         let Some(session) = self.state.sessions.iter().find(|s| s.tabs.iter().any(|t| t.id == id)) else { return };
         let run = session.tabs.iter().find(|t| t.id == id).and_then(|t| t.run.as_ref());
         let said = run.and_then(|r| r.claude.as_deref()).filter(|_| !waiting).and_then(restore::last_message);
@@ -2585,7 +2574,7 @@ mod tests {
 
     /// Con lazygit de verdad, si está instalado, en repositorios temporales.
     #[test]
-    fn lazygit_notifies_when_it_needs_you() {
+    fn lazygit_notifies_only_when_the_commit_is_drafted() {
         let sh = |script: &str| std::process::Command::new("/bin/sh").args(["-c", script]).output().unwrap();
         if !sh("command -v lazygit && command -v git").status.success() {
             return;
@@ -2617,35 +2606,33 @@ mod tests {
         r.ready();
         let other = r.app.current_tab().unwrap();
 
-        // Un push que falla.
+        // Un push, aunque falle, no avisa ni enciende el punto.
         r.app.open_tab(tab, &r.ctx.clone());
         r.frame(vec![]);
         r.text("P");
-        r.wait("push", |r| r.app.agent(&[tab]) == Some(Agent::Working));
-        assert!(r.app.sent.is_empty());
+        r.wait("push", |r| r.screen().contains("Pushing"));
         r.app.open_tab(other, &r.ctx.clone());
-        r.wait("aviso del error", |r| r.app.sent.len() == 1);
-        assert_eq!(r.app.sent[0].tab, tab);
-        assert!(r.app.sent[0].title.ends_with("lazygit te necesita"), "{}", r.app.sent[0].title);
-        assert!(r.app.sent[0].body.starts_with("Error: "), "{}", r.app.sent[0].body);
-
-        // Al cerrar el error queda libre, y un menú que se abre a mano no avisa.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            r.frame(vec![]);
+            assert_eq!(r.app.agent(&[tab]), None);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(r.app.sent.is_empty() && r.app.alerts.is_empty());
         r.app.open_tab(tab, &r.ctx.clone());
         r.frame(vec![]);
+        assert!(r.screen().contains("Error"), "{}", r.screen());
         r.key(Key::Escape, Modifiers::NONE);
-        r.wait("libre", |r| r.app.agent(&[tab]).is_none());
-        r.text("?");
-        r.wait("menú", |r| r.screen().contains("Keybindings─"));
-        r.wait("consulta", |r| r.app.consoles[&tab].terminal.agent().is_none());
-        r.key(Key::Escape, Modifiers::NONE);
-        r.wait("menú cerrado", |r| !r.screen().contains("Keybindings─"));
+        r.wait("error cerrado", |r| !r.screen().contains("─Error─"));
 
         // Un comando lento que acaba abriendo el editor.
         r.text("X");
         r.wait("comando", |r| r.app.agent(&[tab]) == Some(Agent::Working));
         r.app.open_tab(other, &r.ctx.clone());
-        r.wait("aviso del editor", |r| r.app.sent.len() == 2);
-        assert_eq!(r.app.sent[1].body, "El mensaje del commit espera tu revisión");
+        r.wait("aviso del editor", |r| r.app.sent.len() == 1);
+        assert!(r.app.sent[0].title.ends_with("lazygit te necesita"), "{}", r.app.sent[0].title);
+        assert_eq!((r.app.sent[0].tab, r.app.sent[0].body.as_str()), (tab, "El mensaje del commit está listo para revisar"));
+        assert!(r.app.alerts.is_empty());
         // Lazygit y el editor pueden tardar un instante en cerrarse.
         drop(r);
         for _ in 0..20 {

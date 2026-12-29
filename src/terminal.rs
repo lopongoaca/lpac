@@ -14,14 +14,13 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::Rgb;
 use eframe::egui;
 
 use crate::agent::{self, Agent};
-use crate::lazygit::{self, Look};
+use crate::lazygit::Lazygit;
 use crate::model::Id;
 use crate::restore::{self, Hooks, Resume, Running};
 use crate::theme;
@@ -159,17 +158,6 @@ pub struct Terminal {
     poll_at: Option<Instant>,
     /// Archivo donde el shell anota el comando en curso.
     note: PathBuf,
-}
-
-struct Lazygit {
-    pid: i32,
-    /// Ya mostró su interfaz: antes de eso solo está arrancando.
-    started: bool,
-    working: bool,
-    /// Hay algo por responder, aunque lo haya abierto la persona.
-    open: bool,
-    /// Lo que pide, si apareció sin que la persona lo abriera.
-    need: Option<String>,
 }
 
 /// Lo que se averigua en cada consulta.
@@ -327,9 +315,9 @@ impl Terminal {
         self.lazygit.is_some()
     }
 
-    /// Lo que pide lazygit.
-    pub fn need(&self) -> Option<&str> {
-        self.lazygit.as_ref()?.need.as_deref()
+    /// Lo que hay por revisar en lazygit.
+    pub fn need(&self) -> Option<&'static str> {
+        self.lazygit.as_ref()?.need
     }
 
     pub fn agent_name(&self) -> Option<&str> {
@@ -369,7 +357,7 @@ impl Terminal {
         let status = self.refresh();
         self.track_output(burst);
         // El fin del trabajo puede no traer más salida: se vuelve a mirar.
-        let watched = self.claude.is_some() || self.lazygit.is_some() || self.program.as_deref().is_some_and(agent::is_silent);
+        let watched = self.claude.is_some() || self.program.as_deref().is_some_and(agent::is_silent);
         if watched && (burst || self.agent() == Some(Agent::Working)) {
             self.poll_at = Some(Instant::now() + AGENT_DELAY);
             self.shared.ctx.request_repaint_after(AGENT_DELAY);
@@ -380,31 +368,10 @@ impl Terminal {
     /// Un agente callado trabaja si lleva un rato escribiendo sin pausa y no es
     /// el eco de lo que hace la persona.
     fn look_at_lazygit(&mut self, pid: Option<i32>) {
-        /// Una ventana que sale tanto después de la última tecla salió sola.
-        const ALONE: Duration = Duration::from_secs(2);
-        let Some(pid) = pid.filter(|_| self.program.as_deref() == Some("lazygit")) else {
-            self.lazygit = None;
-            return;
-        };
-        let before = self.lazygit.take().filter(|l| l.pid == pid);
-        let (lines, tui) = {
-            let term = self.term.lock();
-            let grid = term.grid();
-            let row = |y: usize| (0..grid.columns()).map(|x| grid[Line(y as i32)][Column(x)].c).collect::<String>();
-            ((0..grid.screen_lines()).map(row).collect::<Vec<_>>(), term.mode().contains(TermMode::ALT_SCREEN))
-        };
-        let started = tui || before.as_ref().is_some_and(|l| l.started);
-        let look = if started { lazygit::look(&lines, tui, &descendants(pid)) } else { Look::Idle };
-        let need = match (&look, before) {
-            (Look::Needs(text), Some(b)) => {
-                let alone = !self.shared.visible.load(Ordering::Relaxed)
-                    || self.typed.get().is_none_or(|t| t.elapsed() >= ALONE);
-                (b.need.is_some() || b.working || (!b.open && alone)).then(|| text.clone())
-            },
-            _ => None,
-        };
-        let (working, open) = (look == Look::Working, matches!(look, Look::Needs(_)));
-        self.lazygit = Some(Lazygit { pid, started, working, open, need });
+        let before = self.lazygit.take();
+        let Some(pid) = pid.filter(|_| self.program.as_deref() == Some("lazygit")) else { return };
+        let tui = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
+        self.lazygit = Some(before.unwrap_or_default().next(tui, &descendants(pid)));
     }
 
     fn track_output(&mut self, burst: bool) {
