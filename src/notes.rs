@@ -1,13 +1,15 @@
 //! Notas: un texto continuo dividido en bloques, que se guarda solo.
 
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{Context, Event, Frame, Id, Key, Margin, Modifiers, Rect, ScrollArea, Sense, Shape, TextEdit, Ui, vec2};
+use eframe::egui::{Align, Context, Event, Frame, Id, Key, Margin, Modifiers, Rect, ScrollArea, Sense, Shape, TextEdit, Ui, vec2};
 
+use crate::palette::fold;
 use crate::theme::{self, ACCENT, SURFACE};
 
 /// Línea que abre cada bloque en el archivo.
@@ -21,6 +23,23 @@ struct Block {
     text: String,
 }
 
+/// Sitio de una nota donde aparece lo buscado. Las posiciones son en caracteres.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Found {
+    pub place: Place,
+    pub line: String,
+    /// Parte de `line` que coincide.
+    pub mark: Range<usize>,
+    /// Es la línea que da nombre a la nota.
+    pub title: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Place {
+    block: usize,
+    range: Range<usize>,
+}
+
 pub struct Note {
     path: PathBuf,
     blocks: Vec<Block>,
@@ -30,6 +49,8 @@ pub struct Note {
     edges: (bool, bool),
     /// Cuándo toca guardar; vacío si no hay cambios.
     due: Option<f64>,
+    /// Sitio por mostrar y seleccionar la próxima vez que se dibuje.
+    reveal: Option<Place>,
     pub error: Option<String>,
     /// No se pudo leer: ni se edita ni se escribe encima.
     pub unreadable: bool,
@@ -79,6 +100,7 @@ impl Note {
             blocks,
             edges: (false, false),
             due: None,
+            reveal: None,
             unreadable: error.is_some(),
             error,
         }
@@ -88,6 +110,55 @@ impl Note {
     pub fn title(&self) -> Option<&str> {
         let mut lines = self.blocks.iter().flat_map(|b| b.text.lines());
         lines.find_map(|l| Some(l.trim_start_matches(['#', '-', '*', ' ', '\t']).trim()).filter(|l| !l.is_empty()))
+    }
+
+    /// Busca en el texto palabras ya pasadas por `fold`. Un bloque sirve si las
+    /// tiene todas; de él salen las líneas que las tienen juntas o, si no hay,
+    /// la primera que tiene alguna.
+    pub fn find(&self, words: &[&str]) -> Vec<Found> {
+        const MOST: usize = 5;
+        let mut found = vec![];
+        if words.is_empty() {
+            return found;
+        }
+        // La misma línea que elige `title`.
+        let names = |l: &str| !l.trim_start_matches(['#', '-', '*', ' ', '\t']).trim().is_empty();
+        let mut named = false;
+        for (block, b) in self.blocks.iter().enumerate() {
+            let first = if named { None } else { b.text.lines().position(names) };
+            named |= first.is_some();
+            let folded = fold(&b.text);
+            if !words.iter().all(|w| folded.contains(w)) {
+                continue;
+            }
+            let mut start = 0;
+            let mut lines = vec![];
+            for (n, (line, folded)) in b.text.split('\n').zip(folded.split('\n')).enumerate() {
+                let count = words.iter().filter(|w| folded.contains(*w)).count();
+                if count > 0 {
+                    lines.push((count, start, line, folded, first == Some(n)));
+                }
+                start += line.chars().count() + 1;
+            }
+            let together = lines.iter().any(|l| l.0 == words.len());
+            let some = if together { MOST } else { 1 };
+            for (_, start, line, folded, title) in lines.into_iter().filter(|l| !together || l.0 == words.len()).take(some) {
+                let hit = words.iter().filter_map(|w| Some((folded.find(w)?, *w))).min();
+                let Some((byte, word)) = hit else { continue };
+                let at = folded[..byte].chars().count();
+                let mark = at..at + word.chars().count();
+                let range = start + mark.start..start + mark.end;
+                found.push(Found { place: Place { block, range }, line: line.into(), mark, title });
+                if found.len() == MOST {
+                    return found;
+                }
+            }
+        }
+        found
+    }
+
+    pub fn reveal(&mut self, place: Place) {
+        self.reveal = Some(place);
     }
 
     pub fn is_blank(&self) -> bool {
@@ -213,6 +284,15 @@ impl Note {
 
     pub fn show(&mut self, ui: &mut Ui, font_size: f32, active: bool) {
         let ctx = ui.ctx().clone();
+        let reveal = if active { self.reveal.take().filter(|p| p.block < self.blocks.len()) } else { None };
+        if let Some(Place { block, range }) = &reveal {
+            self.go(&ctx, *block, false);
+            let id = self.widget(*block);
+            let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
+            let range = CCursorRange::two(CCursor::new(range.start), CCursor::new(range.end));
+            state.cursor.set_char_range(Some(range));
+            state.store(&ctx, id);
+        }
         if active {
             let focused = ctx.memory(|m| m.focused());
             if focused.is_none() {
@@ -263,7 +343,10 @@ impl Note {
                     let galley = &output.galley;
                     let row = galley.layout_from_cursor(range.primary).row;
                     self.edges = (row == 0, row + 1 >= galley.rows.len());
-                    if id != was || self.edges != (false, false) && changed {
+                    if reveal.is_some() {
+                        let at = galley.pos_from_cursor(range.primary).translate(output.galley_pos.to_vec2());
+                        ui.scroll_to_rect(at, Some(Align::Center));
+                    } else if id != was || self.edges != (false, false) && changed {
                         let at = galley.pos_from_cursor(range.primary).translate(output.galley_pos.to_vec2());
                         ui.scroll_to_rect(at.expand(12.0), None);
                     }
@@ -309,6 +392,27 @@ mod tests {
         }
         assert_eq!(parse(""), [""]);
         assert_eq!(parse("sin marca\n∞∞∞text\notro"), ["sin marca", "otro"]);
+    }
+
+    #[test]
+    fn finds_text() {
+        let dir = std::env::temp_dir().join(format!("elepe-notes-find-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("n.txt");
+        fs::write(&path, format!("{MARK}\n# Diseño\nİ ñandú: canción web\n{MARK}\nweb\notra\nCANCION\n")).unwrap();
+        let note = Note::open(path);
+        let find = |words: &[&str]| -> Vec<(usize, Range<usize>, String)> {
+            note.find(words).into_iter().map(|f| (f.place.block, f.place.range, f.line)).collect()
+        };
+        assert_eq!(find(&["cancion"]), [(0, 18..25, "İ ñandú: canción web".into()), (1, 9..16, "CANCION".into())]);
+        // Juntas en una línea, o repartidas en el bloque.
+        assert_eq!(find(&["web", "cancion"]), [(0, 18..25, "İ ñandú: canción web".into()), (1, 0..3, "web".into())]);
+        let titles = |word| note.find(&[word]).iter().map(|f| f.title).collect::<Vec<_>>();
+        assert_eq!(titles("diseno"), [true]);
+        assert_eq!(titles("web"), [false, false]);
+        assert!(find(&["otra", "nandu"]).is_empty());
+        assert!(find(&[]).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

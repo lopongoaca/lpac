@@ -37,7 +37,7 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 | ⌘1…9, ⌃Tab, ⌥⌘← → | Cambiar de consola |
 | ⌥⌘↑ ↓ | Cambiar de sesión |
 | ⌘R / ⇧⌘R | Renombrar consola / sesión |
-| ⇧⌘P | Buscar sesión o consola |
+| ⇧⌘P | Buscar sesiones, consolas y texto dentro de las notas |
 | ⌘B / ⇧⌘B | Mostrar u ocultar sesiones / archivos |
 | ⌘+ ⌘- ⌘0 | Tamaño de letra |
 | ⌘K | Limpiar |

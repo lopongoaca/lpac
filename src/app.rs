@@ -19,7 +19,7 @@ use crate::model::{Session, Id, State, short_path};
 use crate::notify::{self, Message, Notifier};
 use crate::notes::{self, Note};
 use crate::restore::{self, Hooks, Running};
-use crate::palette::{Entry, Outcome, Palette};
+use crate::palette::{Entry, Hit, Outcome, Palette};
 use crate::servers::{self, Project, Server, Servers};
 use crate::terminal::{Notice, Terminal};
 use crate::theme::{self, ACCENT, CHROME, HOVER, SELECTED, SURFACE, TEXT, TEXT_DIM, TEXT_MID};
@@ -741,10 +741,29 @@ impl App {
                 entries.push(Entry { session: id, tab: Some(i), title, detail: s.title(), color });
             }
         }
-        match palette.show(ctx, &entries) {
+        let find = |words: &[&str]| {
+            let mut hits = Vec::new();
+            for id in self.state.visual_order() {
+                let Some(s) = self.state.session(id).filter(|s| s.notes) else { continue };
+                let color = theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1;
+                for (tab, t) in s.tabs.iter().enumerate() {
+                    let found = self.notes.get(&t.id).map(|n| n.find(words)).unwrap_or_default();
+                    let detail = format!("{} · {}", self.tab_label(t.id), s.title());
+                    // El título ya sale como nombre de la pestaña, si no tiene otro.
+                    let found = found.into_iter().filter(|f| !f.title || t.name.is_some());
+                    hits.extend(found.map(|found| Hit { session: id, tab, found, detail: detail.clone(), color }));
+                }
+            }
+            hits
+        };
+        match palette.show(ctx, &entries, find) {
             Outcome::Open => self.palette = Some(palette),
             Outcome::Close => ctx.request_repaint(),
-            Outcome::Pick(session, tab) => {
+            Outcome::Pick(session, tab, place) => {
+                let id = tab.and_then(|t| Some(self.state.session(session)?.tabs.get(t)?.id));
+                if let (Some(place), Some(note)) = (place, id.and_then(|id| self.notes.get_mut(&id))) {
+                    note.reveal(place);
+                }
                 actions.push(Action::Select(session));
                 actions.extend(tab.map(Action::SelectTab));
             },
@@ -2452,6 +2471,37 @@ mod tests {
         r.key(Key::P, Modifiers::SHIFT);
         r.text("P-ok");
         r.wait("P", |r| r.app.palette.is_none() && r.screen().contains("P-ok"));
+    }
+
+    #[test]
+    fn palette_finds_text_inside_notes() {
+        let mut r = Rig::new("find-notes");
+        r.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.frame(vec![]);
+        let note = r.app.current_tab().unwrap();
+        r.text("Lista");
+        r.key(Key::Enter, Modifiers::COMMAND);
+        for i in 0..80 {
+            r.text(&format!("relleno {i}"));
+            r.key(Key::Enter, Modifiers::NONE);
+        }
+        r.text("la contraseña del módem");
+        r.key(Key::Enter, Modifiers::COMMAND);
+        r.text("fin");
+        r.key(Key::N, Modifiers::COMMAND);
+        r.ready();
+        assert_ne!(r.app.current_tab(), Some(note));
+        r.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.text("modem");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert_eq!(r.app.current_tab(), Some(note));
+        // Queda seleccionado: lo que se escriba lo reemplaza.
+        r.text("router");
+        let texts = r.app.notes[&note].texts();
+        assert!(texts[1].ends_with("la contraseña del router"), "{texts:?}");
+        assert_eq!((texts[0], texts[2]), ("Lista", "fin"));
     }
 
     #[test]
