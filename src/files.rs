@@ -133,7 +133,7 @@ impl Files {
     }
 }
 
-fn run_open(args: &[&std::ffi::OsStr]) {
+pub fn run_open(args: &[&std::ffi::OsStr]) {
     if let Ok(mut child) = std::process::Command::new("/usr/bin/open").args(args).spawn() {
         std::thread::spawn(move || child.wait());
     }

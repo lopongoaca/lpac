@@ -383,6 +383,17 @@ impl Terminal {
         (pid > 0 && pid != self.shell_pid).then_some(pid)
     }
 
+    /// Grupo en primer plano, si `pid` es parte de él. Si ahí hay un agente de IA
+    /// no se devuelve: interrumpirlo sería detener al agente.
+    pub fn foreground_group(&self, pid: i32) -> Option<i32> {
+        let group = self.foreground().filter(|group| unsafe { libc::getpgid(pid) } == *group)?;
+        (!process_path(group).is_some_and(|path| crate::servers::is_agent(&path))).then_some(group)
+    }
+
+    pub fn shell_pid(&self) -> i32 {
+        self.shell_pid
+    }
+
     pub fn is_busy(&self) -> bool {
         self.foreground().is_some()
     }
@@ -396,7 +407,7 @@ impl Drop for Terminal {
 }
 
 #[cfg(target_os = "macos")]
-fn process_cwd(pid: i32) -> Option<PathBuf> {
+pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
     unsafe {
@@ -413,6 +424,25 @@ fn process_cwd(pid: i32) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn process_path(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; 4096];
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    buf.truncate(usize::try_from(len).ok().filter(|len| *len > 0)?);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn parent_pid(pid: i32) -> Option<i32> {
+    unsafe {
+        let mut info: libc::proc_bsdshortinfo = mem::zeroed();
+        let size = mem::size_of_val(&info) as i32;
+        let read = libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size);
+        (read == size).then_some(info.pbsi_ppid as i32)
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn process_name(pid: i32) -> Option<String> {
     let mut buf = [0u8; 256];
     let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -420,8 +450,19 @@ fn process_name(pid: i32) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn process_cwd(pid: i32) -> Option<PathBuf> {
+pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_path(pid: i32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn parent_pid(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit(')').next()?.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(not(target_os = "macos"))]

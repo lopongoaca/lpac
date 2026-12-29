@@ -19,6 +19,7 @@ use crate::notify::{self, Message, Notifier};
 use crate::notes::{self, Note};
 use crate::restore::{self, Hooks, Running};
 use crate::palette::{Entry, Outcome, Palette};
+use crate::servers::{self, Server, Servers};
 use crate::terminal::{Notice, Terminal};
 use crate::theme::{self, ACCENT, CHROME, HOVER, SELECTED, SURFACE, TEXT, TEXT_DIM, TEXT_MID};
 use crate::view::{self, View};
@@ -31,6 +32,9 @@ const ROW_STEP: f32 = ROW + 1.0;
 /// Altura del centro de los botones de ventana de macOS.
 const LIGHTS_Y: f32 = 16.0;
 const BUTTON: f32 = 22.0;
+const SERVER: f32 = 22.0;
+/// Servidores a la vista antes de tener que desplazarse.
+const SERVERS: usize = 6;
 /// Espacio de los botones de ventana de macOS.
 const LIGHTS: f32 = 78.0;
 
@@ -70,6 +74,7 @@ enum Action {
     NewSession(Option<Id>),
     NewNotes(Option<Id>),
     OpenFolder,
+    NewSessionAt(PathBuf),
     AskCloseSession(Id),
     NewTab,
     SelectTab(usize),
@@ -84,6 +89,9 @@ enum Action {
     Color(Id, usize),
     Rename(Item),
     ToggleSidebar,
+    ToggleServers,
+    AskStop(i32, u16),
+    GoToTab(Id),
     ToggleFiles,
     OpenFile(PathBuf),
 }
@@ -92,6 +100,8 @@ enum Action {
 enum Close {
     Tab(Id),
     Session(Id),
+    /// Servidor levantado fuera de la app, por proceso y puerto.
+    Server(i32, u16),
     App,
 }
 
@@ -112,6 +122,7 @@ pub struct App {
     /// Consolas con programas por relanzar desde la última vez.
     pending: Vec<Id>,
     files: Files,
+    servers: Servers,
     editors: Vec<(PathBuf, Arc<Mutex<Editor>>)>,
     palette: Option<Palette>,
     title: String,
@@ -190,6 +201,8 @@ impl App {
             hooks,
             pending,
             files: Files::default(),
+            // Las pruebas ponen su propia lista.
+            servers: if cfg!(test) { Servers::default() } else { Servers::watch(ctx) },
             editors: Vec::new(),
             palette: None,
             title: String::new(),
@@ -391,6 +404,7 @@ impl App {
                 self.state.remove_session(id);
                 self.dirty = true;
             },
+            Close::Server(pid, port) => self.stop_server(pid, port, ctx),
             Close::App => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -412,6 +426,7 @@ impl App {
         match what {
             Close::Tab(id) => vec![id],
             Close::Session(id) => self.session_tabs(id),
+            Close::Server(..) => vec![],
             Close::App => self.consoles.keys().copied().collect(),
         }
     }
@@ -434,6 +449,9 @@ impl App {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.state.add_session(dir, None);
                 }
+            },
+            Action::NewSessionAt(dir) => {
+                self.state.add_session(dir, None);
             },
             Action::AskCloseSession(id) => self.ask_close(Close::Session(id), ctx),
             Action::NewTab => match self.state.active {
@@ -486,6 +504,16 @@ impl App {
             },
             Action::Rename(item) => self.start_rename(item),
             Action::ToggleSidebar => self.state.sidebar = !self.state.sidebar,
+            Action::ToggleServers => self.state.servers_collapsed = !self.state.servers_collapsed,
+            Action::AskStop(pid, port) => {
+                // Lo de fuera puede ser de otro trabajo: se confirma.
+                match self.server(pid, port).map(|s| self.server_tab(&s)) {
+                    Some(Some(_)) => self.stop_server(pid, port, ctx),
+                    Some(None) => self.confirm = Some(Close::Server(pid, port)),
+                    None => {},
+                }
+            },
+            Action::GoToTab(id) => self.open_tab(id, ctx),
             Action::ToggleFiles => {
                 self.state.files = !self.state.files;
                 self.files.refresh();
@@ -719,6 +747,7 @@ impl App {
             actions.push(Action::NewNotes(None));
         }
 
+        self.server_list(ui, actions);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = ROW_STEP - ROW;
             let top = self.state.top();
@@ -755,6 +784,131 @@ impl App {
             }
             if rest.double_clicked() {
                 actions.push(Action::NewSession(None));
+            }
+        });
+    }
+
+    /// Pie de la barra: qué servidores hay, en qué puerto y dónde.
+    fn server_list(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let list = self.servers.list();
+        if list.is_empty() {
+            return;
+        }
+        let rows = if self.state.servers_collapsed { 0 } else { list.len().min(SERVERS) };
+        let height = 1.0 + HEAD + 4.0 + rows as f32 * SERVER + 6.0;
+        Panel::bottom("servers")
+            .frame(Frame::NONE.fill(CHROME))
+            .show_separator_line(false)
+            .exact_size(height)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().hline(line.shrink2(vec2(16.0, 0.0)).x_range(), line.center().y, Stroke::new(1.0, SELECTED));
+                ui.add_space(4.0);
+                let (head, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD), Sense::click());
+                let ink = if response.hovered() { TEXT_MID } else { TEXT_DIM };
+                chevron_icon(ui, pos2(head.left() + 20.0, head.center().y), self.state.servers_collapsed);
+                let title = pos2(head.left() + 32.0, head.center().y);
+                ui.painter().text(title, Align2::LEFT_CENTER, "Servidores", theme::ui(11.0), ink);
+                let count = pos2(head.right() - 18.0, head.center().y);
+                ui.painter().text(count, Align2::RIGHT_CENTER, list.len().to_string(), theme::ui(10.5), TEXT_DIM);
+                if response.clicked() {
+                    actions.push(Action::ToggleServers);
+                }
+                if !self.state.servers_collapsed {
+                    ScrollArea::vertical().id_salt("servers").auto_shrink(false).show(ui, |ui| {
+                        for server in &list {
+                            self.server_row(ui, server, actions);
+                        }
+                    });
+                }
+            });
+    }
+
+    fn server(&self, pid: i32, port: u16) -> Option<Server> {
+        self.servers.list().into_iter().find(|s| s.pid() == pid && s.port == port)
+    }
+
+    fn stop_server(&self, pid: i32, port: u16, ctx: &egui::Context) {
+        let Some(server) = self.server(pid, port) else { return };
+        let console = self.server_tab(&server).and_then(|t| self.consoles.get(&t));
+        self.servers.stop(&server, console.and_then(|c| c.terminal.foreground_group(pid)), ctx);
+    }
+
+    /// Consola de la app desde la que se levantó un servidor.
+    fn server_tab(&self, server: &Server) -> Option<Id> {
+        self.consoles.iter().find(|(_, c)| server.family.contains(&c.terminal.shell_pid())).map(|(id, _)| *id)
+    }
+
+    fn server_row(&self, ui: &mut Ui, server: &Server, actions: &mut Vec<Action>) {
+        let tab = self.server_tab(server);
+        let session = tab.and_then(|t| self.state.sessions.iter().find(|s| s.tabs.iter().any(|x| x.id == t)));
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), SERVER), Sense::click());
+        let row = rect.shrink2(vec2(8.0, 0.5));
+        let stopping = self.servers.is_stopping(server);
+        let hovered = ui.rect_contains_pointer(rect);
+        if hovered {
+            ui.painter().rect_filled(row, 6, HOVER);
+        }
+        // El color de su sesión; un aro si se levantó fuera de la app.
+        let dot = pos2(row.left() + 12.0, row.center().y);
+        match session {
+            Some(s) => {
+                let color = theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1;
+                ui.painter().rect_filled(Rect::from_center_size(dot, vec2(7.0, 7.0)), 2, color);
+            },
+            None => {
+                ui.painter().circle_stroke(dot, 3.0, Stroke::new(1.0, TEXT_DIM));
+            },
+        }
+        let port = pos2(row.left() + 23.0, row.center().y);
+        let port = ui.painter().text(port, Align2::LEFT_CENTER, server.port.to_string(), theme::mono(11.0, false, false), if stopping { TEXT_DIM } else { TEXT });
+        let end = row.right() - if hovered && !stopping { 48.0 } else { 8.0 };
+        let label = Rect::from_min_max(pos2(port.right() + 9.0, row.top()), pos2(end, row.bottom()));
+        let (name, ink) = if stopping { ("Deteniendo…", TEXT_DIM) } else { (server.project.as_str(), TEXT_MID) };
+        clipped(ui, label, name, theme::ui(11.5), ink);
+
+        // Va después de la fila, para quedar encima y recibir su propio clic.
+        if hovered && !stopping {
+            let button = Rect::from_center_size(pos2(row.right() - 14.0, row.center().y), vec2(18.0, 18.0));
+            let stop = button.translate(vec2(-20.0, 0.0));
+            if icon_button(ui, stop, ("stop", server.port, server.pid()), "Detener", stop_icon) {
+                actions.push(Action::AskStop(server.pid(), server.port));
+            }
+            if icon_button(ui, button, ("browse", server.port, server.pid()), "Abrir en el navegador", browse_icon) {
+                servers::open_browser(server.port);
+            }
+        }
+        let origin = match (session, tab) {
+            (Some(s), Some(t)) => format!("{} › {}", s.title(), self.tab_label(t)),
+            _ => "Fuera de lpac".to_owned(),
+        };
+        let tip = format!("localhost:{} · {}\n{}\n{origin}", server.port, server.program, short_path(&server.cwd));
+        let response = response.on_hover_text(tip);
+        if response.clicked() {
+            match tab {
+                Some(tab) => actions.push(Action::GoToTab(tab)),
+                None => servers::open_browser(server.port),
+            }
+        }
+        response.context_menu(|ui| {
+            if let Some(tab) = tab
+                && ui.button("Ir a su consola").clicked()
+            {
+                actions.push(Action::GoToTab(tab));
+            }
+            if ui.button("Abrir en el navegador").clicked() {
+                servers::open_browser(server.port);
+            }
+            if ui.button("Copiar dirección").clicked() {
+                ui.ctx().copy_text(format!("http://localhost:{}", server.port));
+            }
+            if ui.button("Abrir su carpeta como sesión").clicked() {
+                actions.push(Action::NewSessionAt(server.cwd.clone()));
+            }
+            ui.separator();
+            if ui.button("Detener").clicked() {
+                actions.push(Action::AskStop(server.pid(), server.port));
             }
         });
     }
@@ -1238,7 +1392,11 @@ impl App {
         let count = self.busy(&tabs);
         let written = self.written(&tabs);
         let unsaved = self.unsaved(what);
-        if count + unsaved + written == 0 {
+        let server = match what {
+            Close::Server(pid, port) => self.server(pid, port),
+            _ => None,
+        };
+        if count + unsaved + written == 0 && server.is_none() {
             // El programa terminó mientras se preguntaba.
             self.confirm = None;
             self.close(what, ctx);
@@ -1248,6 +1406,7 @@ impl App {
             Close::Tab(_) if written > 0 => "¿Cerrar esta nota?",
             Close::Tab(_) => "¿Cerrar esta consola?",
             Close::Session(_) => "¿Cerrar esta sesión?",
+            Close::Server(..) => "¿Detener este servidor?",
             Close::App => "¿Salir de lpac?",
         };
         let mut detail = match count {
@@ -1255,6 +1414,10 @@ impl App {
             1 => "Hay 1 programa en ejecución y se va a detener. ".to_owned(),
             n => format!("Hay {n} programas en ejecución y se van a detener. "),
         };
+        if let Some(s) = &server {
+            let place = short_path(&s.cwd);
+            detail = format!("{} en el puerto {}, de {place}. Se levantó fuera de lpac.", s.program, s.port);
+        }
         if what == Close::App && count > 0 {
             detail += "Al reabrir se retoma lo que se pueda. ";
         }
@@ -1278,7 +1441,7 @@ impl App {
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().button_padding = vec2(12.0, 5.0);
-                if ui.button("Cerrar").clicked() {
+                if ui.button(if server.is_some() { "Detener" } else { "Cerrar" }).clicked() {
                     answer = Some(true);
                 }
                 if ui.button("Cancelar").clicked() {
@@ -1320,6 +1483,7 @@ impl App {
             }
         }
 
+        self.servers.set_front(ctx.input(|i| i.focused));
         let mut actions = Vec::new();
         if self.confirm.is_none() {
             self.shortcuts(&ctx, &mut actions);
@@ -1522,6 +1686,17 @@ fn agent_icon(ui: &Ui, c: Pos2, agent: Agent, id: impl std::hash::Hash + std::fm
     };
     let area = Rect::from_center_size(c, vec2(14.0, 14.0));
     ui.interact(area, ui.id().with(id), Sense::hover()).on_hover_text(tip);
+}
+
+fn stop_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    ui.painter().rect_stroke(Rect::from_center_size(c, vec2(8.0, 8.0)), 1, stroke, egui::StrokeKind::Middle);
+}
+
+/// Flecha que sale de un recuadro.
+fn browse_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let p = |x: f32, y: f32| c + vec2(x, y);
+    ui.painter().line_segment([p(-3.5, 3.5), p(3.5, -3.5)], stroke);
+    ui.painter().add(egui::Shape::line(vec![p(-1.5, -3.5), p(3.5, -3.5), p(3.5, 1.5)], stroke));
 }
 
 fn note_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
@@ -1944,6 +2119,81 @@ mod tests {
         r.app.notices.0.send((999, Notice::Open)).unwrap();
         r.frame(vec![]);
         assert_eq!(r.app.current_tab(), Some(tab));
+    }
+
+    #[test]
+    fn servers_lead_to_their_console() {
+        let mut r = Rig::new("servers");
+        r.ready();
+        let tab = r.app.current_tab().unwrap();
+        let shell = r.app.consoles[&tab].terminal.shell_pid();
+        r.key(Key::N, Modifiers::COMMAND);
+        r.ready();
+        let server = |port, family| Server {
+            port,
+            family,
+            program: "node".into(),
+            cwd: "/tmp".into(),
+            project: "web".into(),
+        };
+        r.app.servers.set(vec![server(3000, vec![1, 2]), server(4321, vec![9999999, shell])]);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert_eq!(r.app.server_tab(&r.app.servers.list()[0]), None);
+        assert_ne!(r.app.current_tab(), Some(tab));
+        // La última fila, pegada al borde de abajo.
+        r.click(pos2(90.0, 760.0 - 6.0 - SERVER / 2.0));
+        assert_eq!(r.app.current_tab(), Some(tab));
+        // El título pliega la lista.
+        r.click(pos2(90.0, 760.0 - 6.0 - SERVER * 2.0 - HEAD / 2.0));
+        assert!(r.app.state.servers_collapsed);
+    }
+
+    #[test]
+    fn stopping_servers() {
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let find = |port| servers::find().into_iter().find(|s| s.port == port);
+        let mut r = Rig::new("stop");
+        r.ready();
+        let tab = r.app.current_tab().unwrap();
+        let bottom = 760.0 - 6.0 - SERVER / 2.0;
+        // El panel mide 190: la fila acaba en 182 y «Detener» está a 34.
+        let stop = pos2(182.0 - 34.0, bottom);
+
+        // Uno propio se detiene de una vez, junto con quien lo lanzó.
+        let port = free();
+        r.text(&format!("sh -c 'nc -lk 127.0.0.1 {port}; sleep 50'"));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("servidor", |_| find(port).is_some());
+        r.app.servers.set(vec![find(port).unwrap()]);
+        r.frame(vec![]);
+        r.click(stop);
+        r.frame(vec![]);
+        assert!(r.app.confirm.is_none());
+        r.wait("detenido", |r| find(port).is_none() && r.app.busy(&[tab]) == 0);
+
+        // Uno de fuera pregunta antes, y cancelar lo deja en paz.
+        let port = free();
+        let mut child = std::process::Command::new("/usr/bin/nc")
+            .args(["-lk", "127.0.0.1", &port.to_string()])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        r.wait("servidor", |_| find(port).is_some());
+        r.app.servers.set(vec![find(port).unwrap()]);
+        r.frame(vec![]);
+        r.click(stop);
+        r.frame(vec![]);
+        assert!(matches!(r.app.confirm, Some(Close::Server(..))));
+        r.key(Key::Escape, Modifiers::NONE);
+        assert!(r.app.confirm.is_none() && child.try_wait().unwrap().is_none());
+        r.click(stop);
+        r.key(Key::Enter, Modifiers::NONE);
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no se detuvo");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

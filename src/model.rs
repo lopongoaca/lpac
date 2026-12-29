@@ -83,6 +83,8 @@ pub struct State {
     pub sidebar_width: f32,
     pub files: bool,
     pub files_width: f32,
+    /// Lista de servidores plegada.
+    pub servers_collapsed: bool,
     pub window: [f32; 2],
 }
 
@@ -101,6 +103,7 @@ impl Default for State {
             sidebar_width: 190.0,
             files: false,
             files_width: 230.0,
+            servers_collapsed: false,
             window: [1200.0, 760.0],
         }
     }
