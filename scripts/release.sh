@@ -4,6 +4,7 @@
 #   xcrun notarytool store-credentials lpac
 set -eu
 cd "$(dirname "$0")/.."
+command -v uvx >/dev/null || { echo "Falta uv, para armar el DMG: brew install uv" >&2; exit 1; }
 profile=${LPAC_NOTARY_PROFILE:-lpac}
 [ "$(uname -m)" = arm64 ] || { echo "Hay que armarla en un Mac con Apple Silicon." >&2; exit 1; }
 if ! xcrun notarytool history --keychain-profile "$profile" >/dev/null; then
@@ -35,10 +36,7 @@ ditto -c -k --keepParent "$app" "$work/lpac.zip"
 notarize "$work/lpac.zip"
 xcrun stapler staple "$app"
 
-mkdir "$work/dmg"
-ditto "$app" "$work/dmg/lpac.app"
-ln -s /Applications "$work/dmg/Applications"
-hdiutil create -quiet -volname lpac -srcfolder "$work/dmg" -fs HFS+ -format UDZO "$work/lpac.dmg"
+uvx --from dmgbuild==2.0.0 dmgbuild -s scripts/dmg.py -D "app=$app" lpac "$work/lpac.dmg"
 identity=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p')
 codesign --force --timestamp --sign "$identity" "$work/lpac.dmg"
 notarize "$work/lpac.dmg"

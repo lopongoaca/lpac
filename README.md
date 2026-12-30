@@ -134,7 +134,7 @@ cargo test             # runs the whole app without a window, using real shells
 
 `bundle.sh` signs with the *Developer ID Application* certificate in your keychain, or with the identity in `ELEPE_SIGN`. Without a certificate it signs ad hoc, and macOS may ask for permissions again after each build.
 
-`scripts/release.sh` builds the notarized download. It needs a paid Apple Developer account. The updater expects each GitHub release to be tagged `vX.Y.Z` and to include the `.dmg` with the name the script gives it.
+`scripts/release.sh` builds the notarized download. It needs a paid Apple Developer account and [uv](https://docs.astral.sh/uv/), which runs `dmgbuild`. The updater expects each GitHub release to be tagged `vX.Y.Z` and to include the `.dmg` with the name the script gives it.
 
 <details>
 <summary>How the code is organized</summary>
