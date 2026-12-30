@@ -1,5 +1,7 @@
 //! Dibuja una consola y le envía teclado y ratón.
 
+use std::sync::Arc;
+
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -13,6 +15,7 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use crate::images::{self, Image, Images, Tile};
 use crate::terminal::Terminal;
 use crate::{glyphs, keys, theme};
 
@@ -25,6 +28,8 @@ pub struct View {
     reporting: Option<u8>,
     last_cell: (usize, usize),
     focused: bool,
+    /// Imagen en la que se hizo clic, para verla en grande.
+    pub zoom: Option<Arc<Image>>,
 }
 
 struct Metrics {
@@ -79,7 +84,7 @@ pub fn show(ui: &mut Ui, terminal: &mut Terminal, view: &mut View, font_size: f3
 
     let term = terminal.term.lock();
     let painter = ui.painter_at(area);
-    let cursor = paint(&painter, &term, &m, origin, font_size, focused, &view.preedit);
+    let cursor = paint(&painter, &term, &m, origin, font_size, focused, &view.preedit, &terminal.images);
     if typing {
         // Activa el IME del sistema: teclas muertas (´ + a), emoji, etc.
         ui.output_mut(|o| {
@@ -142,12 +147,25 @@ fn pointer(ui: &Ui, response: &Response, terminal: &Terminal, view: &mut View, o
     let side = if at.x - col as f32 > 0.5 { Side::Right } else { Side::Left };
     let point = Point::new(Line(row as i32 - term.grid().display_offset() as i32), Column(col));
     let inside = response.contains_pointer();
+    // Una imagen se amplía; el programa no se entera del clic.
+    let over = inside && at.x >= 0.0 && at.y >= 0.0 && at.x < cols as f32 && at.y < lines as f32;
+    let image = tile_at(&term, point).filter(|_| over && !modifiers.shift && view.reporting.is_none());
+    if let Some((image, _)) = image.and_then(|t| terminal.images.get(t)) {
+        ui.set_cursor_icon(CursorIcon::ZoomIn);
+        if response.clicked() {
+            view.zoom = Some(image);
+        }
+        if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            return;
+        }
+    }
     // Con Shift se selecciona aunque el programa capture el ratón.
     let report = mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift && !modifiers.command;
 
     if inside {
         let link = modifiers.command.then(|| link_at(&term, point)).flatten();
         ui.set_cursor_icon(match (&link, report) {
+            _ if image.is_some() => CursorIcon::ZoomIn,
             (Some(_), _) => CursorIcon::PointingHand,
             (None, true) => CursorIcon::Default,
             (None, false) => CursorIcon::Text,
@@ -246,6 +264,16 @@ fn pointer(ui: &Ui, response: &Response, terminal: &Terminal, view: &mut View, o
     }
 }
 
+/// El pedazo de imagen de esa celda, si lo es.
+fn tile_at<T>(term: &Term<T>, point: Point) -> Option<Tile> {
+    let row = &term.grid()[point.line];
+    if row[point.column].c != images::PLACEHOLDER {
+        return None;
+    }
+    // Las celdas pueden depender de la anterior.
+    (0..=point.column.0).fold(None, |left, col| Tile::of(&row[Column(col)], left))
+}
+
 /// URL bajo el cursor: enlace OSC 8 o texto que empiece por http(s)://.
 fn link_at<T>(term: &Term<T>, point: Point) -> Option<String> {
     let safe = |url: &str| ["http://", "https://", "mailto:"].iter().any(|p| url.starts_with(p));
@@ -309,6 +337,7 @@ fn paint<T: EventListener>(
     font_size: f32,
     focused: bool,
     preedit: &str,
+    images: &Images,
 ) -> Rect {
     let content = term.renderable_content();
     let offset = content.display_offset as i32;
@@ -330,6 +359,8 @@ fn paint<T: EventListener>(
     let mut backgrounds = Vec::new();
     let mut special = Vec::new();
     let mut texts = Vec::new();
+    // Cada imagen, dónde empieza y qué parte se ve.
+    let mut pictures: Vec<(Tile, Pos2, Rect)> = Vec::new();
 
     for row in 0..term.screen_lines() as i32 {
         let line = Line(row - offset);
@@ -343,6 +374,7 @@ fn paint<T: EventListener>(
         let mut run = String::new();
         let mut blank = true;
         let mut bg_run: Option<(usize, usize, Color32)> = None;
+        let mut left = None;
 
         for col in 0..term.columns() {
             let cell = &cells[Column(col)];
@@ -366,8 +398,19 @@ fn paint<T: EventListener>(
             // deja un hueco en la línea.
             let flags = cell.flags;
             let hidden = flags.intersects(Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            left = Tile::of(cell, left);
+            if let Some(tile) = left {
+                let rect = cell_rect(row, col, 1);
+                let start = rect.min - vec2(tile.col as f32 * m.cell.x, tile.row as f32 * m.cell.y);
+                let near = |p: Pos2| (p - start).length() < 0.5;
+                match pictures.iter_mut().find(|(t, p, _)| t.same(&tile) && near(*p)) {
+                    Some((.., seen)) => *seen = seen.union(rect),
+                    None => pictures.push((tile, start, rect)),
+                }
+            }
+            let hidden = hidden || left.is_some();
             let mut c = if hidden || cell.c.is_control() { ' ' } else { cell.c };
-            if !c.is_ascii() || cell.zerowidth().is_some() {
+            if left.is_none() && (!c.is_ascii() || cell.zerowidth().is_some()) {
                 let wide = flags.contains(Flags::WIDE_CHAR);
                 let plain = !wide && cell.zerowidth().is_none();
                 let fits = plain && !glyphs::is_drawn(c) && {
@@ -410,6 +453,13 @@ fn paint<T: EventListener>(
     for (pos, job) in texts {
         let galley = painter.layout_job(job);
         painter.galley(pos, galley, theme::TEXT);
+    }
+    for (tile, start, seen) in pictures {
+        let Some((image, (cols, rows))) = images.get(tile) else { continue };
+        let space = Rect::from_min_size(start, vec2(cols as f32 * m.cell.x, rows as f32 * m.cell.y));
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        let clip = seen.intersect(painter.clip_rect());
+        painter.with_clip_rect(clip).image(image.texture.id(), images::fit(image.size, space), uv, Color32::WHITE);
     }
     for (rect, cell, c, fg) in special {
         if glyphs::draw(painter, rect, c, fg, m.px) {

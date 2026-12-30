@@ -20,6 +20,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 use eframe::egui;
 
 use crate::agent::{self, Agent};
+use crate::images::{self, Images};
 use crate::lazygit::Lazygit;
 use crate::model::Id;
 use crate::restore::{self, Hooks, Resume, Running};
@@ -140,6 +141,7 @@ impl Dimensions for Size {
 
 pub struct Terminal {
     pub term: Arc<FairMutex<Term<Listener>>>,
+    pub images: Arc<Images>,
     shared: Arc<Shared>,
     pty: EventLoopSender,
     master: OwnedFd,
@@ -242,6 +244,17 @@ impl Terminal {
         let listener = Listener(shared.clone());
         let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+        let images = Arc::<Images>::default();
+        let filter = {
+            let (replies, sizes) = (listener.clone(), shared.clone());
+            let cell = move || {
+                let size = sizes.size.lock().unwrap();
+                (size.cell_width, size.cell_height)
+            };
+            images::Filter::new(images.clone(), ctx.clone(), move |text| replies.reply(text), cell)
+        };
+        let file = pty.file().try_clone()?;
+        let pty = images::Pty::new(pty, file, filter);
         let events = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let sender = events.channel();
         let _ = shared.pty.set(sender.clone());
@@ -249,6 +262,7 @@ impl Terminal {
 
         Ok(Self {
             term,
+            images,
             shared,
             pty: sender,
             master,

@@ -34,6 +34,7 @@ lpac works on its own as a terminal with sessions, notes and a file explorer. Th
 | Restoring running programs on reopen | zsh | Only known-safe programs restart by themselves |
 | Command suggestions with `# question` | zsh, and [Claude Code](https://code.claude.com/docs) installed and signed in | Local consoles only. Needs internet and counts toward your Claude usage |
 | Command suggestions with ⌘I | Claude Code installed and signed in | Also works inside SSH consoles. Same internet and usage notes |
+| Images in the console | Claude Code | Other programs work only if they use the Kitty graphics protocol with Unicode placeholders |
 | Agent status and notifications | Claude Code, Codex or opencode running in lpac | opencode status is a guess based on its output, and can't tell when it is waiting for you |
 | lazygit notification | [lazygit](https://github.com/jesseduffield/lazygit), with your own custom command that writes the commit message and opens a terminal editor | Only tells you that the message is ready to review |
 | macOS notifications | The packaged app, and your permission when macOS asks | They don't work with `cargo run` |
@@ -51,6 +52,7 @@ The terminal uses JetBrains Mono if it is installed, and Menlo if not.
 - Each session holds several consoles in tabs. Group, rename, color, pin and drag them in any order.
 - Split a tab into panes, side by side or stacked, to see several consoles or notes at once. Drag the line between them to resize, or double-click it to even them out. Panes come back when you reopen the app.
 - ⌃Q jumps back to the previous session, and ⌃1…9 goes straight to one.
+- Images you attach in Claude Code show up right in the console. Click one to see it large; Esc or another click closes it.
 - When you reopen the app, your sessions and folders come back. Claude Code (in the same conversation), lazygit, vim, `pnpm dev` and similar programs restart. Any other command is typed at the prompt but **not run**, so a deploy never repeats itself.
 - Commands that start with a space are not recorded.
 
@@ -142,6 +144,7 @@ cargo test             # runs the whole app without a window, using real shells
 - `terminal.rs`: PTY and emulation with `alacritty_terminal`, one thread per console.
 - `view.rs`, `glyphs.rs`, `keys.rs`: grid drawing, keyboard, mouse and selection.
 - `app.rs`: sidebar, tabs, shortcuts and dialogs (egui + OpenGL).
+- `images.rs`: images in the console (Kitty graphics protocol).
 - `split.rs`: panes inside a tab.
 - `files.rs`, `editor.rs`, `palette.rs`: file explorer, editor windows and search.
 - `agent.rs`, `lazygit.rs`: status of AI agents and lazygit.

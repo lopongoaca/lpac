@@ -1240,18 +1240,21 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lpac"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "alacritty_terminal",
+ "base64",
  "block2 0.6.2",
  "dirs",
  "eframe",
+ "image",
  "libc",
  "memmap2",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications 0.3.2",
+ "polling",
  "rfd",
  "serde",
  "serde_json",

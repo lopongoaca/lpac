@@ -17,6 +17,7 @@ use crate::ask::{self, Ask};
 use crate::editor::Editor;
 use crate::files::{self, Files};
 use crate::hotkeys;
+use crate::images;
 use crate::model::{Session, Id, State, short_path};
 use crate::notify::{self, Message, Notifier};
 use crate::notes::{self, Note};
@@ -207,6 +208,8 @@ pub struct App {
     updates: Updates,
     /// Lista de atajos a la vista.
     hotkeys: bool,
+    /// Imagen de una consola, en grande.
+    picture: Option<Arc<images::Image>>,
     /// Dónde se dibujan las consolas y cuál tenía el teclado.
     area: Rect,
     typing: Option<Id>,
@@ -304,6 +307,7 @@ impl App {
             systems: Default::default(),
             claude: None,
             hotkeys: false,
+            picture: None,
             area: Rect::ZERO,
             typing: None,
             title: String::new(),
@@ -2066,7 +2070,7 @@ impl App {
 
         let overlay = self.palette.is_some()
             || self.ask.is_some()
-            || self.hotkeys || self.updates.open
+            || self.hotkeys || self.picture.is_some() || self.updates.open
             || self.rename.is_some() || self.confirm.is_some() || egui::Popup::is_any_open(ui.ctx());
         let split = self.state.current().and_then(|s| s.split_of(id)).filter(|s| !s.zoom);
         let (panes, bars) = split.map_or_else(|| (vec![(id, self.area)], vec![]), |s| s.root.place(self.area));
@@ -2156,6 +2160,7 @@ impl App {
         }
 
         view::show(ui, &mut console.terminal, &mut console.view, self.state.font_size, active, active && !overlay);
+        self.picture = console.view.zoom.take().or(self.picture.take());
     }
 
     /// Abre o cierra el cuadro que sugiere comandos para la consola a la vista.
@@ -2289,7 +2294,7 @@ impl App {
         self.servers.set_front(ctx.input(|i| i.focused));
         self.watch_starts(&ctx);
         let mut actions = Vec::new();
-        if self.confirm.is_none() && !self.hotkeys && !self.updates.open {
+        if self.confirm.is_none() && !self.hotkeys && self.picture.is_none() && !self.updates.open {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -2373,6 +2378,7 @@ impl App {
         self.search(&ctx, &mut actions);
         self.ask_dialog(&ctx);
         self.hotkeys = self.hotkeys && hotkeys::show(&ctx);
+        self.picture = self.picture.take().filter(|p| images::show(&ctx, p));
         match self.updates.show(&ctx) {
             Some(updates::Choice::Restart) => {
                 self.updates.relaunch = true;
@@ -3398,6 +3404,44 @@ mod tests {
         r.app.state.session_mut(session).unwrap().ssh = None;
         r.frame(vec![]);
         assert!(r.app.remotes.is_empty());
+    }
+
+    #[test]
+    fn images_open_on_click() {
+        let mut r = Rig::new("images");
+        r.ready();
+        // Como Claude: activa el ratón, manda la imagen y pinta 6×3 celdas.
+        let script = r#"
+import sys
+D=[0x305,0x30d,0x30e,0x310,0x312,0x33d]
+o="\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H\x1b_Ga=T,U=1,q=2,i=66051,f=24,s=2,v=1,c=6,r=3,p=1;/wAAAAD/\x1b\\\x1b[38;2;1;2;3m"
+for y in range(3): o+="\x1b[%d;3H"%(y+5)+"".join(chr(0x10eeee)+chr(D[y])+chr(D[x]) for x in range(6))
+sys.stdout.write(o+"\x1b[m\x1b[12;1Hlis"+"to\n"); sys.stdout.flush()
+sys.stdin.readline()
+"#;
+        let file = r.path.with_file_name("imagen.py");
+        std::fs::write(&file, script).unwrap();
+        r.text(&format!("python3 -I {}", file.display()));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("imagen", |r| r.screen().contains("listo"));
+        r.frame(vec![]);
+        let find = |r: &Rig| {
+            let id = r.app.current_tab().unwrap();
+            let (cols, lines) = r.app.consoles[&id].terminal.dimensions();
+            let inner = r.app.area.shrink2(vec2(10.0, 6.0));
+            let cell = vec2((inner.width() / cols as f32).floor(), (inner.height() / lines as f32).floor());
+            inner.min + vec2(4.5 * cell.x, 5.5 * cell.y)
+        };
+        let at = find(&r);
+        r.click(at + vec2(300.0, 0.0));
+        assert!(r.app.picture.is_none());
+        r.click(at);
+        r.frame(vec![]);
+        assert_eq!(r.app.picture.as_ref().unwrap().size, vec2(2.0, 1.0));
+        // Mientras se ve en grande, el teclado no llega a la consola.
+        r.key(Key::Escape, Modifiers::NONE);
+        r.frame(vec![]);
+        assert!(r.app.picture.is_none());
     }
 
     #[test]

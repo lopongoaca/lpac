@@ -5,6 +5,7 @@ mod editor;
 mod files;
 mod glyphs;
 mod hotkeys;
+mod images;
 mod keys;
 #[cfg(target_os = "macos")]
 mod lazygit;
