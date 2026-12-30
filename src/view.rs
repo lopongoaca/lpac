@@ -45,7 +45,7 @@ impl Metrics {
     }
 }
 
-pub fn show(ui: &mut Ui, terminal: &mut Terminal, view: &mut View, font_size: f32, wants_focus: bool) {
+pub fn show(ui: &mut Ui, terminal: &mut Terminal, view: &mut View, font_size: f32, active: bool, wants_focus: bool) {
     let area = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(area, Sense::click_and_drag());
     let m = Metrics::new(ui, font_size);
@@ -61,8 +61,10 @@ pub fn show(ui: &mut Ui, terminal: &mut Terminal, view: &mut View, font_size: f3
     if wants_focus && !response.has_focus() {
         response.request_focus();
     }
-    let focused = response.has_focus() && ui.input(|i| i.focused);
-    if response.has_focus() {
+    // Entre paneles solo escribe el que está en uso.
+    let typing = active && response.has_focus();
+    let focused = typing && ui.input(|i| i.focused);
+    if typing {
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
         ui.memory_mut(|mem| mem.set_focus_lock_filter(response.id, filter));
         keyboard(ui, terminal, view);
@@ -78,7 +80,7 @@ pub fn show(ui: &mut Ui, terminal: &mut Terminal, view: &mut View, font_size: f3
     let term = terminal.term.lock();
     let painter = ui.painter_at(area);
     let cursor = paint(&painter, &term, &m, origin, font_size, focused, &view.preedit);
-    if response.has_focus() {
+    if typing {
         // Activa el IME del sistema: teclas muertas (´ + a), emoji, etc.
         ui.output_mut(|o| {
             o.ime = Some(egui::output::IMEOutput {

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+use crate::split::{Node, Split};
 use serde::{Deserialize, Serialize};
 
 use crate::restore::Running;
@@ -52,9 +53,101 @@ pub struct Session {
     /// Servidor de `~/.ssh/config` al que se conectan sus consolas.
     #[serde(default)]
     pub ssh: Option<String>,
+    /// Pestañas divididas en paneles. Cada panel es un `Tab`, seguidos en `tabs`;
+    /// `active` es el panel en uso.
+    #[serde(default)]
+    pub splits: Vec<Split>,
 }
 
 impl Session {
+    pub fn split_of(&self, tab: Id) -> Option<&Split> {
+        self.splits.iter().find(|s| s.root.panes().contains(&tab))
+    }
+
+    pub fn split_mut(&mut self, tab: Id) -> Option<&mut Split> {
+        self.splits.iter_mut().find(|s| s.root.panes().contains(&tab))
+    }
+
+    /// Lo que se ve como una pestaña: sus paneles, o ella sola.
+    pub fn unit(&self, tab: Id) -> Vec<Id> {
+        self.split_of(tab).map_or_else(|| vec![tab], |s| s.root.panes())
+    }
+
+    /// Las pestañas de la barra, en orden.
+    pub fn units(&self) -> Vec<Vec<Id>> {
+        let mut units: Vec<Vec<Id>> = vec![];
+        for tab in &self.tabs {
+            if !units.iter().any(|u| u.contains(&tab.id)) {
+                units.push(self.unit(tab.id));
+            }
+        }
+        units
+    }
+
+    /// Pasa a un panel o pestaña. `false` si ya no existe.
+    pub fn focus(&mut self, tab: Id) -> bool {
+        let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return false };
+        self.active = i;
+        if let Some(split) = self.split_mut(tab)
+            && split.focus != tab
+        {
+            split.focus = tab;
+            split.zoom = false;
+        }
+        true
+    }
+
+    /// Pasa a una pestaña de la barra, en el panel donde se estaba.
+    pub fn select(&mut self, unit: usize) {
+        if let Some(first) = self.units().get(unit).map(|u| u[0]) {
+            let tab = self.split_of(first).map_or(first, |s| s.focus);
+            self.focus(tab);
+        }
+    }
+
+    /// Mueve la pestaña completa a ese lugar de la barra.
+    pub fn move_unit(&mut self, tab: Id, to: usize) {
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        let mut units = self.units();
+        let Some(from) = units.iter().position(|u| u.contains(&tab)) else { return };
+        let unit = units.remove(from);
+        let to = if from < to { to - 1 } else { to };
+        units.insert(to.min(units.len()), unit);
+        self.arrange(&units);
+        self.active = self.tabs.iter().position(|t| Some(t.id) == active).unwrap_or(0);
+    }
+
+    fn arrange(&mut self, units: &[Vec<Id>]) {
+        let order: Vec<Id> = units.concat();
+        self.tabs.sort_by_key(|t| order.iter().position(|o| *o == t.id));
+    }
+
+    /// Descarta divisiones que no cuadran con las pestañas.
+    fn repair(&mut self) {
+        let mut seen: Vec<Id> = vec![];
+        let tabs: Vec<Id> = self.tabs.iter().map(|t| t.id).collect();
+        self.splits.retain_mut(|s| {
+            let panes = s.root.panes();
+            let good = panes.len() > 1 && panes.iter().enumerate().all(|(i, p)| {
+                tabs.contains(p) && !seen.contains(p) && !panes[..i].contains(p)
+            });
+            if good {
+                s.root.repair();
+                if !panes.contains(&s.focus) {
+                    s.focus = panes[0];
+                }
+                seen.extend(panes);
+            }
+            good
+        });
+        let active = tabs.get(self.active).or(tabs.last()).copied();
+        self.arrange(&self.units());
+        self.active = 0;
+        if let Some(active) = active {
+            self.focus(active);
+        }
+    }
+
     pub fn title(&self) -> String {
         if let Some(name) = &self.name {
             return name.clone();
@@ -90,6 +183,8 @@ pub struct State {
     pub files_width: f32,
     /// Lista de servidores plegada.
     pub servers_collapsed: bool,
+    /// Buscar y bajar versiones nuevas sin preguntar.
+    pub updates: bool,
     pub window: [f32; 2],
 }
 
@@ -110,6 +205,7 @@ impl Default for State {
             files: false,
             files_width: 230.0,
             servers_collapsed: false,
+            updates: true,
             window: [1200.0, 760.0],
         }
     }
@@ -166,7 +262,7 @@ impl State {
             if s.group.is_some_and(|g| !groups.contains(&g)) {
                 s.group = None;
             }
-            s.active = s.active.min(s.tabs.len().saturating_sub(1));
+            s.repair();
             max = s.tabs.iter().map(|t| t.id).chain([s.id, max]).max().unwrap_or(max);
         }
         self.next_id = self.next_id.max(max + 1);
@@ -205,7 +301,7 @@ impl State {
         let id = self.new_id();
         let tab = Tab { id: self.new_id(), name: None, cwd: cwd.clone(), run: None, note: None };
         let color = self.sessions.len();
-        self.sessions.push(Session { id, name: None, color, group, cwd, tabs: vec![tab], active: 0, notes: false, ssh: None });
+        self.sessions.push(Session { id, name: None, color, group, cwd, tabs: vec![tab], active: 0, notes: false, ssh: None, splits: vec![] });
         if group.is_none() {
             self.order.push(id);
         }
@@ -229,13 +325,31 @@ impl State {
         let id = self.new_id();
         if let Some(s) = self.session_mut(session) {
             let cwd = s.tabs.get(s.active).map_or(&s.cwd, |t| &t.cwd).clone();
-            let at = if s.tabs.is_empty() { 0 } else { s.active + 1 };
+            // Después de todos los paneles de la actual.
+            let unit = s.tabs.get(s.active).map(|t| s.unit(t.id)).unwrap_or_default();
+            let at = s.tabs.iter().rposition(|t| unit.contains(&t.id)).map_or(0, |i| i + 1);
             s.tabs.insert(at, Tab { id, name: None, cwd, run: None, note: None });
             s.active = at;
         }
     }
 
-    /// Quita una pestaña. La sesión se conserva aunque quede vacía.
+    /// Divide el panel en uso y pasa al nuevo, que empieza en la misma carpeta.
+    pub fn add_pane(&mut self, session: Id, down: bool) -> Option<Id> {
+        let id = self.new_id();
+        let s = self.session_mut(session)?;
+        let from = s.tabs.get(s.active)?;
+        let (at, cwd) = (from.id, from.cwd.clone());
+        s.tabs.insert(s.active + 1, Tab { id, name: None, cwd, run: None, note: None });
+        if s.split_of(at).is_none() {
+            s.splits.push(Split { root: Node::Pane(at), focus: at, zoom: false });
+        }
+        s.split_mut(at)?.root.divide(at, id, down);
+        // Las pestañas siguen el orden en que se ven los paneles.
+        s.arrange(&s.units());
+        s.focus(id);
+        Some(id)
+    }
+
     /// Pestaña con nombre al final de la sesión, sin quitar de la vista la actual.
     pub fn add_back_tab(&mut self, session: Id, cwd: PathBuf, name: &str) -> Option<Id> {
         let id = self.new_id();
@@ -244,13 +358,31 @@ impl State {
         Some(id)
     }
 
+    /// Quita una pestaña o panel. La sesión se conserva aunque quede vacía.
     pub fn remove_tab(&mut self, tab: Id) {
         for s in &mut self.sessions {
             if let Some(i) = s.tabs.iter().position(|t| t.id == tab) {
+                let was = i == s.active;
+                // El espacio de un panel queda para el de al lado.
+                let mut beside = None;
+                if let Some(split) = s.split_mut(tab) {
+                    beside = split.root.remove(tab);
+                    split.zoom = false;
+                    if split.focus == tab {
+                        split.focus = beside.unwrap_or(tab);
+                    }
+                }
+                s.splits.retain(|split| matches!(split.root, Node::Row { .. }));
                 let gone = s.tabs.remove(i);
                 s.cwd = gone.cwd;
                 if i < s.active || s.active >= s.tabs.len() {
                     s.active = s.active.saturating_sub(1);
+                }
+                if was && let Some(next) = beside.or_else(|| {
+                    let next = s.tabs.get(s.active)?.id;
+                    Some(s.split_of(next).map_or(next, |split| split.focus))
+                }) {
+                    s.focus(next);
                 }
             }
         }
@@ -562,6 +694,47 @@ mod tests {
         assert!(st.session(a).unwrap().tabs.is_empty());
         st.add_tab(a);
         assert_eq!(st.session(a).unwrap().active, 0);
+    }
+
+    #[test]
+    fn panes_stay_together() {
+        let (mut st, a, ..) = three();
+        let first = st.session(a).unwrap().tabs[0].id;
+        st.add_tab(a);
+        let last = st.session(a).unwrap().tabs[1].id;
+        st.session_mut(a).unwrap().select(0);
+        let right = st.add_pane(a, false).unwrap();
+        st.session_mut(a).unwrap().focus(first);
+        let below = st.add_pane(a, true).unwrap();
+        let s = st.session(a).unwrap();
+        assert_eq!(s.units(), [vec![first, below, right], vec![last]]);
+        assert_eq!(s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [first, below, right, last]);
+        // Una pestaña nueva va después de los paneles; al volver se recuerda cuál era.
+        st.add_tab(a);
+        let s = st.session_mut(a).unwrap();
+        let new = s.tabs[3].id;
+        assert_eq!(s.units(), [vec![first, below, right], vec![new], vec![last]]);
+        s.select(0);
+        assert_eq!(s.tabs[s.active].id, below);
+        s.move_unit(first, 3);
+        assert_eq!(s.units(), [vec![new], vec![last], vec![first, below, right]]);
+        assert_eq!(s.tabs[s.active].id, below);
+        // Se guarda y se lee igual; lo que no cuadra se descarta.
+        let text = serde_json::to_string(&st).unwrap();
+        let mut back: State = serde_json::from_str(&text).unwrap();
+        back.repair();
+        assert_eq!(back.session(a).unwrap().units(), st.session(a).unwrap().units());
+        let s = back.session_mut(a).unwrap();
+        s.tabs.retain(|t| t.id != right);
+        back.repair();
+        assert!(back.session(a).unwrap().splits.is_empty());
+        // Cerrar un panel pasa al de al lado, y con uno solo ya no hay división.
+        st.remove_tab(below);
+        let s = st.session(a).unwrap();
+        assert_eq!((s.tabs[s.active].id, s.units().len()), (first, 3));
+        st.remove_tab(right);
+        let s = st.session(a).unwrap();
+        assert!(s.splits.is_empty() && s.tabs[s.active].id == first);
     }
 
     #[test]

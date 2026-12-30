@@ -3,7 +3,7 @@
 A lightweight terminal for macOS, written in Rust. It keeps your consoles in named sessions in a sidebar, next to your notes, dev servers and SSH hosts, and tells you when an AI agent needs you.
 
 > [!WARNING]
-> **Work in progress.** lpac is a personal tool that I use every day and share as is. Expect bugs, missing features and changes without notice. There are no automatic updates and no support guarantees.
+> **Work in progress.** lpac is a personal tool that I use every day and share as is. Expect bugs, missing features and changes without notice. There are no support guarantees.
 
 ## Before you install
 
@@ -13,9 +13,16 @@ A lightweight terminal for macOS, written in Rust. It keeps your consoles in nam
 
 ## Install
 
-Download the zip from [Releases](https://github.com/lopongoaca/lpac/releases), unzip it and move `lpac.app` to Applications. Downloads there are signed and notarized by Apple.
+Download the `.dmg` from [Releases](https://github.com/lopongoaca/lpac/releases), open it and drag `lpac` to Applications. Downloads there are signed and notarized by Apple.
 
-To update, quit lpac and replace the app. Your sessions and notes are stored outside it.
+From version 0.1.1 on, lpac updates itself:
+
+- It checks GitHub for a new release shortly after opening and every 6 hours, and downloads it in the background.
+- It only accepts a download that has the same developer signature as your copy and is notarized by Apple.
+- It **never restarts on its own**. A notice appears in the sidebar, and the update is installed when you quit or choose to restart.
+- To check by hand or turn this off, use *lpac → Buscar actualizaciones…*
+
+Version 0.1.0 can't update itself: quit it and replace the app once. Copies you build yourself only update if they are signed with the same developer certificate as the releases. Your sessions and notes are stored outside the app.
 
 ## What each feature needs
 
@@ -42,6 +49,7 @@ The terminal uses JetBrains Mono if it is installed, and Menlo if not.
 
 ### Sessions
 - Each session holds several consoles in tabs. Group, rename, color, pin and drag them in any order.
+- Split a tab into panes, side by side or stacked, to see several consoles or notes at once. Drag the line between them to resize, or double-click it to even them out. Panes come back when you reopen the app.
 - ⌃Q jumps back to the previous session, and ⌃1…9 goes straight to one.
 - When you reopen the app, your sessions and folders come back. Claude Code (in the same conversation), lazygit, vim, `pnpm dev` and similar programs restart. Any other command is typed at the prompt but **not run**, so a deploy never repeats itself.
 - Commands that start with a space are not recorded.
@@ -70,7 +78,7 @@ The terminal uses JetBrains Mono if it is installed, and Menlo if not.
 
 ## Privacy
 
-- lpac has no telemetry and no account.
+- lpac has no telemetry and no account. On its own it only contacts GitHub, to look for updates, and you can turn that off.
 - Command suggestions run your own Claude Code, which sends your question to Anthropic. In local consoles it also sends which well-known files are in the folder (such as `package.json`), but not their contents. On servers it sends the name of the operating system.
 - Notes, sessions and the last command of each console are stored unencrypted in `~/Library/Application Support/elepe-console`. The folder keeps the app's former name.
 
@@ -82,7 +90,7 @@ The full list is in the app menu, under *lpac → Atajos de teclado*.
 | --- | --- |
 | ⌘N / ⌘O | New session / open a folder as a session |
 | ⇧⌘N | New notes session |
-| ⌘T / ⌘W | New console or note / close it |
+| ⌘T / ⌘W | New console or note / close it (or just its pane) |
 | ⇧⌘W | Close session |
 | ⌘1…9, ⌃Tab, ⌥⌘← → | Switch tabs |
 | ⌃Q | Previous session; hold ⌃ to choose among recent ones |
@@ -91,6 +99,11 @@ The full list is in the app menu, under *lpac → Atajos de teclado*.
 | ⌘R / ⇧⌘R | Rename tab / session |
 | ⇧⌘P | Search sessions, tabs, servers and note text |
 | ⌘I | Suggest commands for the current console |
+| ⌘D / ⇧⌘D | Split to the right / down |
+| ⌥⌘← → ↑ ↓ | Go to the pane on that side. At the edge, switch tab or session |
+| ⌘[ ⌘] | Previous / next pane |
+| ⌃⌘← → ↑ ↓ | Resize the pane |
+| ⇧⌘Enter | Zoom a pane, or show them all again |
 | ⌘B / ⇧⌘B | Show or hide sessions / files |
 | ⌘S | Export the note as `.txt`, or save the open file |
 | ⌘+ ⌘- ⌘0 | Font size |
@@ -121,7 +134,7 @@ cargo test             # runs the whole app without a window, using real shells
 
 `bundle.sh` signs with the *Developer ID Application* certificate in your keychain, or with the identity in `ELEPE_SIGN`. Without a certificate it signs ad hoc, and macOS may ask for permissions again after each build.
 
-`scripts/release.sh` builds the notarized download. It needs a paid Apple Developer account.
+`scripts/release.sh` builds the notarized download. It needs a paid Apple Developer account. The updater expects each GitHub release to be tagged `vX.Y.Z` and to include the `.dmg` with the name the script gives it.
 
 <details>
 <summary>How the code is organized</summary>
@@ -129,6 +142,7 @@ cargo test             # runs the whole app without a window, using real shells
 - `terminal.rs`: PTY and emulation with `alacritty_terminal`, one thread per console.
 - `view.rs`, `glyphs.rs`, `keys.rs`: grid drawing, keyboard, mouse and selection.
 - `app.rs`: sidebar, tabs, shortcuts and dialogs (egui + OpenGL).
+- `split.rs`: panes inside a tab.
 - `files.rs`, `editor.rs`, `palette.rs`: file explorer, editor windows and search.
 - `agent.rs`, `lazygit.rs`: status of AI agents and lazygit.
 - `ask.rs`: command suggestions with ⌘I. `hooks.zsh` handles `#` and records what is running, without touching your zsh configuration.
@@ -138,6 +152,7 @@ cargo test             # runs the whole app without a window, using real shells
 - `restore.rs`: what restarts on reopen. The list of safe programs is in `is_safe`.
 - `notes.rs`, `syntax.rs`: block notes and syntax colors.
 - `model.rs`: sessions and groups, saved in `state.json`.
+- `updates.rs`: finds, verifies and installs new releases.
 - `menu.rs`, `notify.rs`: macOS menu and notifications.
 
 </details>

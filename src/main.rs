@@ -15,10 +15,12 @@ mod notify;
 mod palette;
 mod restore;
 mod servers;
+mod split;
 mod ssh;
 mod syntax;
 mod terminal;
 mod theme;
+mod updates;
 mod view;
 
 use std::path::PathBuf;

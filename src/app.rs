@@ -23,9 +23,11 @@ use crate::notes::{self, Note};
 use crate::restore::{self, Hooks, Running};
 use crate::palette::{Entry, Hit, Outcome, Palette};
 use crate::servers::{self, Project, Server, Servers};
+use crate::split::Bar;
 use crate::ssh::{self, Host, Link};
 use crate::terminal::{Notice, Terminal};
 use crate::theme::{self, ACCENT, CHROME, HOVER, SELECTED, SURFACE, TEXT, TEXT_DIM, TEXT_MID};
+use crate::updates::{self, Updates};
 use crate::view::{self, View};
 
 const BAR: f32 = 34.0;
@@ -120,7 +122,20 @@ enum Action {
     AskCloseSession(Id),
     NewTab,
     SelectTab(usize),
+    /// Un panel, o una pestaña sin dividir.
     AskCloseTab(Id),
+    /// La pestaña completa, con todos sus paneles.
+    AskCloseUnit(Id),
+    /// Divide la pestaña: a la derecha, o hacia abajo.
+    Divide(bool),
+    /// Pasa a otro panel de la pestaña.
+    Pane(Id),
+    /// Amplía el panel en uso, o vuelve a mostrar todos.
+    Zoom,
+    /// Vuelve cada panel una pestaña.
+    Undivide(Id),
+    /// Reparte de nuevo una división de la pestaña a la vista.
+    Ratio(usize, f32),
     MoveTab(Id, usize),
     Drop(Item, Spot),
     ToGroup(Id, Option<Id>),
@@ -144,6 +159,8 @@ enum Action {
 #[derive(Clone, Copy, PartialEq)]
 enum Close {
     Tab(Id),
+    /// Todos los paneles de la pestaña donde está este.
+    Unit(Id),
     Session(Id),
     /// Servidor levantado fuera de la app, por proceso y puerto.
     Server(i32, u16),
@@ -187,8 +204,12 @@ pub struct App {
     systems: ask::Systems,
     /// Otro `claude`, para las pruebas.
     claude: Option<PathBuf>,
+    updates: Updates,
     /// Lista de atajos a la vista.
     hotkeys: bool,
+    /// Dónde se dibujan las consolas y cuál tenía el teclado.
+    area: Rect,
+    typing: Option<Id>,
     title: String,
     notifier: Option<Notifier>,
     #[cfg(target_os = "macos")]
@@ -250,9 +271,12 @@ impl App {
         if fresh {
             state.add_session(dirs::home_dir().unwrap_or_else(|| "/".into()), None);
         }
+        let staged = path.with_file_name("actualizacion");
+        let updates = if cfg!(test) { Updates::off(staged) } else { Updates::watch(ctx, staged, state.updates) };
         let mut app = Self {
             state,
             path,
+            updates,
             dirty: fresh,
             consoles: HashMap::new(),
             failed: HashMap::new(),
@@ -280,6 +304,8 @@ impl App {
             systems: Default::default(),
             claude: None,
             hotkeys: false,
+            area: Rect::ZERO,
+            typing: None,
             title: String::new(),
             notifier,
             #[cfg(target_os = "macos")]
@@ -365,6 +391,29 @@ impl App {
         s.tabs.get(s.active).map(|t| t.id)
     }
 
+    /// Las consolas a la vista: una, o los paneles de la pestaña.
+    fn visible(&self) -> Vec<Id> {
+        let Some((s, id)) = self.state.current().and_then(|s| Some((s, s.tabs.get(s.active)?.id))) else { return vec![] };
+        match s.split_of(id) {
+            Some(split) if !split.zoom => split.root.panes(),
+            _ => vec![id],
+        }
+    }
+
+    /// La pestaña de la barra donde está `id`, con todos sus paneles.
+    fn unit(&self, id: Id) -> Vec<Id> {
+        self.state.sessions.iter().find(|s| s.tabs.iter().any(|t| t.id == id)).map_or_else(|| vec![id], |s| s.unit(id))
+    }
+
+    /// De qué panel toma su nombre la pestaña: del que tenga uno puesto a mano,
+    /// para que no cambie al pasar de un panel a otro.
+    fn namesake(&self, id: Id) -> Id {
+        let Some(s) = self.state.sessions.iter().find(|s| s.tabs.iter().any(|t| t.id == id)) else { return id };
+        let Some(split) = s.split_of(id) else { return id };
+        let panes = split.root.panes();
+        s.tabs.iter().find(|t| panes.contains(&t.id) && t.name.is_some()).map_or(split.focus, |t| t.id)
+    }
+
     fn session_tabs(&self, id: Id) -> Vec<Id> {
         self.state.session(id).map(|s| s.tabs.iter().map(|t| t.id).collect()).unwrap_or_default()
     }
@@ -388,7 +437,7 @@ impl App {
                 },
                 Notice::Bell => {
                     let focused = ctx.input(|i| i.focused);
-                    if !focused || self.current_tab() != Some(id) {
+                    if !focused || !self.visible().contains(&id) {
                         self.alerts.insert(id);
                     }
                     if !focused {
@@ -399,6 +448,11 @@ impl App {
                 Notice::Copy(text) => ctx.copy_text(text),
                 Notice::Open => self.open_tab(id, ctx),
                 Notice::Quit => self.ask_close(Close::App, ctx),
+                Notice::Updates => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.updates.ask();
+                },
                 Notice::Hotkeys => {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -419,8 +473,7 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         let found = self.state.sessions.iter_mut().find_map(|s| {
-            s.active = s.tabs.iter().position(|t| t.id == id)?;
-            Some(s.id)
+            s.focus(id).then_some(s.id)
         });
         // Pudo cerrarse mientras la notificación seguía a la vista.
         let Some(session) = found else { return };
@@ -440,7 +493,7 @@ impl App {
         /// Entre un paso y otro el agente puede parecer libre un instante.
         const SETTLE: f64 = 1.0;
         let (time, focused) = ctx.input(|i| (i.time, i.focused));
-        let current = self.current_tab();
+        let visible = self.visible();
         let mut stopped = vec![];
         self.working.retain(|id, _| self.consoles.contains_key(id));
         for (&id, console) in &self.consoles {
@@ -458,7 +511,7 @@ impl App {
         }
         for (id, agent) in stopped {
             self.working.remove(&id);
-            if !(focused && current == Some(id)) {
+            if !(focused && visible.contains(&id)) {
                 self.announce(id, agent == Some(Agent::Waiting));
             }
         }
@@ -525,6 +578,11 @@ impl App {
     fn close(&mut self, what: Close, ctx: &egui::Context) {
         match what {
             Close::Tab(id) => self.close_tab(id),
+            Close::Unit(id) => {
+                for tab in self.unit(id) {
+                    self.close_tab(tab);
+                }
+            },
             Close::Session(id) => {
                 for tab in self.session_tabs(id) {
                     self.close_tab(tab);
@@ -553,6 +611,7 @@ impl App {
     fn affected(&self, what: Close) -> Vec<Id> {
         match what {
             Close::Tab(id) => vec![id],
+            Close::Unit(id) => self.unit(id),
             Close::Session(id) => self.session_tabs(id),
             Close::Server(..) => vec![],
             Close::App => self.consoles.keys().copied().collect(),
@@ -593,29 +652,49 @@ impl App {
             Action::NewTab => match self.state.active {
                 Some(id) => {
                     self.state.add_tab(id);
-                    self.load_notes();
-                    let alias = self.state.session(id).and_then(|s| s.ssh.clone());
-                    if let (Some(alias), Some(tab)) = (alias, self.current_tab()) {
-                        self.commands.insert(tab, ssh::command(&alias));
-                    }
+                    self.begin_tab();
                 },
                 None => self.apply(Action::NewSession(None), ctx),
             },
             Action::SelectTab(i) => {
-                if let Some(s) = self.state.current_mut().filter(|s| i < s.tabs.len()) {
-                    s.active = i;
+                if let Some(s) = self.state.current_mut() {
+                    s.select(i);
                 }
             },
             Action::AskCloseTab(id) => self.ask_close(Close::Tab(id), ctx),
-            Action::MoveTab(id, to) => {
-                if let Some(s) = self.state.current_mut()
-                    && let Some(from) = s.tabs.iter().position(|t| t.id == id)
+            Action::AskCloseUnit(id) => self.ask_close(Close::Unit(id), ctx),
+            Action::Divide(down) => {
+                if let Some(id) = self.state.active.filter(|_| self.can_divide(down))
+                    && self.state.add_pane(id, down).is_some()
                 {
-                    let active = s.tabs[s.active].id;
-                    let tab = s.tabs.remove(from);
-                    let to = if from < to { to - 1 } else { to };
-                    s.tabs.insert(to.min(s.tabs.len()), tab);
-                    s.active = s.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+                    self.begin_tab();
+                }
+            },
+            Action::Pane(id) => {
+                if let Some(s) = self.state.current_mut() {
+                    s.focus(id);
+                }
+            },
+            Action::Zoom => {
+                let id = self.current_tab();
+                if let Some(split) = id.and_then(|id| self.state.current_mut()?.split_mut(id)) {
+                    split.zoom = !split.zoom;
+                }
+            },
+            Action::Undivide(id) => {
+                if let Some(s) = self.state.current_mut() {
+                    s.splits.retain(|split| !split.root.panes().contains(&id));
+                }
+            },
+            Action::Ratio(index, ratio) => {
+                let id = self.current_tab();
+                if let Some(split) = id.and_then(|id| self.state.current_mut()?.split_mut(id)) {
+                    split.root.set_ratio(index, ratio);
+                }
+            },
+            Action::MoveTab(id, to) => {
+                if let Some(s) = self.state.current_mut() {
+                    s.move_unit(id, to);
                 }
             },
             Action::Drop(Item::Session(id) | Item::Group(id), spot) => match spot {
@@ -668,6 +747,25 @@ impl App {
         }
     }
 
+    /// Prepara la pestaña o el panel recién creado.
+    fn begin_tab(&mut self) {
+        self.load_notes();
+        let alias = self.state.current().and_then(|s| s.ssh.clone());
+        if let (Some(alias), Some(tab)) = (alias, self.current_tab()) {
+            self.commands.insert(tab, ssh::command(&alias));
+        }
+    }
+
+    /// Los paneles muy chicos no sirven para nada.
+    fn can_divide(&self, down: bool) -> bool {
+        let Some((s, id)) = self.state.current().and_then(|s| Some((s, s.tabs.get(s.active)?.id))) else { return false };
+        let size = match s.split_of(id) {
+            Some(split) => split.root.place(self.area).0.iter().find(|p| p.0 == id).map_or(self.area.size(), |p| p.1.size()),
+            None => self.area.size(),
+        };
+        if down { size.y >= 140.0 } else { size.x >= 240.0 }
+    }
+
     fn start_rename(&mut self, item: Item) {
         let text = match item {
             Item::Session(id) => self.state.session(id).map(|s| s.title()),
@@ -714,6 +812,9 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let mut pressed = Vec::new();
         let mut quick = Vec::new();
+        let mut push = Vec::new();
+        let split = self.current_tab().and_then(|t| self.state.current()?.split_of(t));
+        let (divided, notes) = (split.is_some(), self.state.current().is_some_and(|s| s.notes));
         ctx.input_mut(|i| {
             i.events.retain(|event| {
                 let Event::Key { key, pressed: true, modifiers: m, repeat, .. } = event else { return true };
@@ -727,6 +828,21 @@ impl App {
                 if control && *key == Key::Escape && self.switch.take().is_some() {
                     return false;
                 }
+                let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+                if divided && arrow && m.command && m.ctrl && !m.alt && !m.shift {
+                    push.push(*key);
+                    return false;
+                }
+                // Solo hacen algo con paneles; ⇧⌘Enter en las notas abre un bloque.
+                let pane = match key {
+                    Key::OpenBracket | Key::CloseBracket => !m.shift && !m.alt,
+                    Key::Enter => m.shift && !m.alt && !notes,
+                    _ => false,
+                };
+                if divided && pane && m.command {
+                    pressed.push((*key, m.shift, m.alt, *repeat));
+                    return false;
+                }
                 let app = (m.command && is_shortcut(*key, m.shift, m.alt)) || (m.ctrl && *key == Key::Tab);
                 if app {
                     pressed.push((*key, m.shift, m.alt, *repeat));
@@ -735,18 +851,33 @@ impl App {
             });
         });
         self.quick_switch(ctx, quick, actions);
+        for arrow in push {
+            let id = self.current_tab();
+            if let Some((id, split)) = id.and_then(|id| Some((id, self.state.current_mut()?.split_mut(id)?))) {
+                self.dirty |= split.root.push(id, arrow);
+            }
+        }
         for (key, shift, alt, repeat) in pressed {
             let size = self.state.font_size;
             match (key, shift, alt) {
                 (Key::Plus | Key::Equals, ..) => self.set_font_size(size + 1.0),
                 (Key::Minus, ..) => self.set_font_size(size - 1.0),
                 (Key::Num0, ..) => self.set_font_size(State::default().font_size),
+                (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight, _, true)
+                    if self.pane_toward(key).is_some() =>
+                {
+                    actions.extend(self.pane_toward(key).map(Action::Pane));
+                },
+                (Key::OpenBracket, ..) => self.step_pane(-1, actions),
+                (Key::CloseBracket, ..) => self.step_pane(1, actions),
                 (Key::ArrowUp, _, true) => self.step_session(-1, actions),
                 (Key::ArrowDown, _, true) => self.step_session(1, actions),
                 (Key::ArrowLeft, _, true) | (Key::Tab, true, _) => self.step_tab(-1, actions),
                 (Key::ArrowRight, _, true) | (Key::Tab, false, _) => self.step_tab(1, actions),
                 _ if repeat => {},
                 (Key::S, ..) => actions.extend(self.current_tab().map(|t| Action::Export(Item::Tab(t)))),
+                (Key::Enter, ..) => actions.push(Action::Zoom),
+                (Key::D, down, _) => actions.push(Action::Divide(down)),
                 (Key::T, false, _) => actions.push(Action::NewTab),
                 (Key::N, false, _) => actions.push(Action::NewSession(None)),
                 (Key::N, true, _) => actions.push(Action::NewNotes(None)),
@@ -764,7 +895,7 @@ impl App {
                     None => self.state.active.map(Action::AskCloseSession),
                 }),
                 (Key::R, true, _) => actions.extend(self.state.active.map(|s| Action::Rename(Item::Session(s)))),
-                (Key::R, false, _) => actions.extend(self.current_tab().map(|t| Action::Rename(Item::Tab(t)))),
+                (Key::R, false, _) => actions.extend(self.current_tab().map(|t| Action::Rename(Item::Tab(self.namesake(t))))),
                 (Key::K, false, _) => {
                     if let Some(c) = self.current_tab().and_then(|t| self.consoles.get(&t)) {
                         c.terminal.term.lock().grid_mut().clear_history();
@@ -888,9 +1019,25 @@ impl App {
 
     fn step_tab(&self, step: isize, actions: &mut Vec<Action>) {
         if let Some(s) = self.state.current().filter(|s| !s.tabs.is_empty()) {
-            let next = (s.active as isize + step).rem_euclid(s.tabs.len() as isize) as usize;
+            let units = s.units();
+            let now = s.tabs.get(s.active).and_then(|t| units.iter().position(|u| u.contains(&t.id))).unwrap_or(0);
+            let next = (now as isize + step).rem_euclid(units.len() as isize) as usize;
             actions.push(Action::SelectTab(next));
         }
+    }
+
+    /// El panel que se ve hacia esa flecha. Sin ninguno, la flecha cambia de
+    /// pestaña o de sesión, como siempre.
+    fn pane_toward(&self, arrow: Key) -> Option<Id> {
+        let id = self.current_tab()?;
+        self.state.current()?.split_of(id)?.root.neighbor(id, arrow)
+    }
+
+    fn step_pane(&self, step: isize, actions: &mut Vec<Action>) {
+        let Some(id) = self.current_tab() else { return };
+        let panes = self.unit(id);
+        let now = panes.iter().position(|p| *p == id).unwrap_or(0) as isize;
+        actions.push(Action::Pane(panes[(now + step).rem_euclid(panes.len() as isize) as usize]));
     }
 
     // --- Archivos ---
@@ -991,7 +1138,7 @@ impl App {
                     note.reveal(place);
                 }
                 actions.push(Action::Select(session));
-                actions.extend(tab.map(Action::SelectTab));
+                actions.extend(id.map(Action::Pane));
             },
         }
     }
@@ -1035,6 +1182,7 @@ impl App {
             }
         }
 
+        self.update_row(ui);
         self.server_list(ui, actions);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = ROW_STEP - ROW;
@@ -1077,6 +1225,22 @@ impl App {
     }
 
     /// Pie de la barra: qué servidores hay, en qué puerto y dónde.
+    /// Aviso de que hay una versión lista, al pie de la barra.
+    fn update_row(&mut self, ui: &mut Ui) {
+        let Some(version) = self.updates.ready() else { return };
+        Panel::bottom("update").frame(Frame::NONE.fill(CHROME)).show_separator_line(false).exact_size(36.0).show(ui, |ui| {
+            let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+            let row = rect.shrink2(vec2(8.0, 4.0));
+            ui.painter().rect_filled(row, 6, if response.hovered() { SELECTED } else { HOVER });
+            ui.painter().circle_filled(pos2(row.left() + 12.0, row.center().y), 3.0, ACCENT);
+            let label = Rect::from_min_max(pos2(row.left() + 23.0, row.top()), row.max - vec2(8.0, 0.0));
+            clipped(ui, label, &format!("lpac {version} está lista"), theme::ui(11.5), TEXT_MID);
+            if response.on_hover_text("Se instala al cerrar la app. Clic para reiniciar ahora.").clicked() {
+                self.updates.open = true;
+            }
+        });
+    }
+
     fn server_list(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let list = self.servers.list();
         let idle = self.servers.idle();
@@ -1693,45 +1857,55 @@ impl App {
         let Some(session) = self.state.current().cloned() else { return };
 
         let room = button.left() - x - 40.0;
-        let width = (room / session.tabs.len().max(1) as f32).clamp(40.0, 150.0);
+        let units = session.units();
+        let width = (room / units.len().max(1) as f32).clamp(40.0, 150.0);
         let top = bar.top() + 5.0;
         let dragging = matches!(egui::DragAndDrop::payload::<Item>(ui.ctx()).as_deref(), Some(Item::Tab(_)));
-        for (i, tab) in session.tabs.iter().enumerate() {
+        let current = session.tabs.get(session.active).map(|t| t.id);
+        for (i, unit) in units.iter().enumerate() {
+            let (first, name) = (unit[0], self.namesake(unit[0]));
+            let split = session.split_of(first);
+            let alert = unit.iter().any(|t| self.alerts.contains(t));
             let rect = Rect::from_min_max(pos2(x, top), pos2(x + width, bar.bottom()));
             x += width;
-            let response = ui.interact(rect, ui.id().with(("tab", tab.id)), Sense::click_and_drag());
-            let active = i == session.active;
+            let response = ui.interact(rect, ui.id().with(("tab", first)), Sense::click_and_drag());
+            let active = current.is_some_and(|c| unit.contains(&c));
             let hovered = ui.rect_contains_pointer(rect);
             let corners = CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
             if active || hovered {
                 ui.painter().rect_filled(rect, corners, if active { SURFACE } else { HOVER });
             }
             let closable = width > 80.0 && (active || hovered);
-            let pad = if closable || self.alerts.contains(&tab.id) { 28.0 } else { 12.0 };
+            let pad = if closable || alert { 28.0 } else { 12.0 };
             let mut label = Rect::from_min_max(rect.min + vec2(12.0, 0.0), rect.max - vec2(pad, 0.0));
-            if let Some(agent) = self.agent(&[tab.id]) {
-                agent_icon(ui, label.left_center() + vec2(4.0, 0.0), agent, ("agent-tab", tab.id));
+            if let Some(agent) = self.agent(unit) {
+                agent_icon(ui, label.left_center() + vec2(4.0, 0.0), agent, ("agent-tab", first));
                 label.min.x += 15.0;
             }
-            if self.renaming(ui, Item::Tab(tab.id), label) {
+            if let Some(split) = split {
+                let ink = if split.zoom { ACCENT } else { TEXT_DIM };
+                split_icon(ui, label.left_center() + vec2(5.0, 0.0), Stroke::new(1.1, ink));
+                label.min.x += 17.0;
+            }
+            if self.renaming(ui, Item::Tab(name), label) {
                 continue;
             }
             let ink = if active { TEXT } else { TEXT_MID };
-            clipped(ui, label, &self.tab_label(tab.id), theme::ui(11.5), ink);
+            clipped(ui, label, &self.tab_label(name), theme::ui(11.5), ink);
 
             let corner = pos2(rect.right() - 16.0, rect.center().y);
             if closable {
                 let area = Rect::from_center_size(corner, vec2(18.0, 18.0));
-                if icon_button(ui, area, ("close", tab.id), "Cerrar (⌘W)", cross_icon) {
-                    actions.push(Action::AskCloseTab(tab.id));
+                if icon_button(ui, area, ("close", first), if split.is_some() { "Cerrar todos los paneles" } else { "Cerrar (⌘W)" }, cross_icon) {
+                    actions.push(Action::AskCloseUnit(first));
                 }
-            } else if self.alerts.contains(&tab.id) {
+            } else if alert {
                 ui.painter().circle_filled(corner, 3.5, ACCENT);
             }
 
-            response.dnd_set_drag_payload(Item::Tab(tab.id));
+            response.dnd_set_drag_payload(Item::Tab(first));
             let after = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.x > rect.center().x);
-            if dragging && response.dnd_hover_payload::<Item>().is_some_and(|f| *f != Item::Tab(tab.id)) {
+            if dragging && response.dnd_hover_payload::<Item>().is_some_and(|f| *f != Item::Tab(first)) {
                 let edge = if after { rect.right() } else { rect.left() };
                 ui.painter().vline(edge, rect.y_range(), Stroke::new(2.0, ACCENT));
             }
@@ -1742,24 +1916,36 @@ impl App {
                 actions.push(Action::MoveTab(from, i + after as usize));
             }
             if response.double_clicked() {
-                actions.push(Action::Rename(Item::Tab(tab.id)));
+                actions.push(Action::Rename(Item::Tab(name)));
             } else if response.clicked() {
                 actions.push(Action::SelectTab(i));
             } else if response.clicked_by(PointerButton::Middle) {
-                actions.push(Action::AskCloseTab(tab.id));
+                actions.push(Action::AskCloseUnit(first));
             }
             response.context_menu(|ui| {
                 if ui.button("Renombrar").clicked() {
-                    actions.push(Action::Rename(Item::Tab(tab.id)));
+                    actions.push(Action::Rename(Item::Tab(name)));
                 }
+                if active {
+                    if ui.button("Dividir a la derecha   ⌘D").clicked() {
+                        actions.push(Action::Divide(false));
+                    }
+                    if ui.button("Dividir hacia abajo   ⇧⌘D").clicked() {
+                        actions.push(Action::Divide(true));
+                    }
+                }
+                if split.is_some() && ui.button("Separar en pestañas").clicked() {
+                    actions.push(Action::Undivide(first));
+                }
+                let shown = split.map_or(first, |s| s.focus);
                 if session.notes {
-                    let full = self.notes.get(&tab.id).is_some_and(|n| !n.unreadable && !n.is_blank());
+                    let full = self.notes.get(&shown).is_some_and(|n| !n.unreadable && !n.is_blank());
                     if ui.add_enabled(full, egui::Button::new("Exportar como .txt…")).clicked() {
-                        actions.push(Action::Export(Item::Tab(tab.id)));
+                        actions.push(Action::Export(Item::Tab(shown)));
                     }
                 }
                 if ui.button("Cerrar").clicked() {
-                    actions.push(Action::AskCloseTab(tab.id));
+                    actions.push(Action::AskCloseUnit(first));
                 }
             });
         }
@@ -1854,11 +2040,12 @@ impl App {
     }
 
     fn console(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        let current = self.current_tab();
+        let visible = self.visible();
         for (id, console) in &self.consoles {
-            console.terminal.set_visible(Some(*id) == current);
+            console.terminal.set_visible(visible.contains(id));
         }
-        let Some(id) = current else {
+        self.area = ui.available_rect_before_wrap();
+        let Some(id) = self.current_tab() else {
             let (text, button) = match self.state.current() {
                 Some(s) if s.notes => ("Esta sesión no tiene notas", "Nueva nota   ⌘T"),
                 Some(_) => ("Esta sesión no tiene consolas abiertas", "Abrir consola   ⌘T"),
@@ -1879,11 +2066,64 @@ impl App {
 
         let overlay = self.palette.is_some()
             || self.ask.is_some()
-            || self.hotkeys
+            || self.hotkeys || self.updates.open
             || self.rename.is_some() || self.confirm.is_some() || egui::Popup::is_any_open(ui.ctx());
+        let split = self.state.current().and_then(|s| s.split_of(id)).filter(|s| !s.zoom);
+        let (panes, bars) = split.map_or_else(|| (vec![(id, self.area)], vec![]), |s| s.root.place(self.area));
+
+        // Un clic en otro panel pasa a él, desde el momento en que se pulsa.
+        let mut id = id;
+        let grip = |bar: &Bar| bar.line.expand2(if bar.down { vec2(0.0, 3.0) } else { vec2(3.0, 0.0) });
+        let press = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        if let Some(pos) = press.filter(|p| !overlay && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()))
+            && !bars.iter().any(|b| grip(b).contains(pos))
+            && let Some((other, _)) = panes.iter().find(|(p, r)| *p != id && r.contains(pos))
+        {
+            id = *other;
+            self.apply(Action::Pane(id), ui.ctx());
+        }
+        // El teclado cambia de dueño: lo suelta quien lo tenía.
+        if !overlay && self.typing != Some(id) {
+            self.typing = Some(id);
+            ui.memory_mut(|m| {
+                if let Some(old) = m.focused() {
+                    m.surrender_focus(old);
+                }
+            });
+        }
+
+        for &(pane, rect) in &panes {
+            let mut child = ui.new_child(UiBuilder::new().id_salt(("pane", pane)).max_rect(rect));
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            self.pane(&mut child, pane, pane == id, overlay);
+            if pane != id {
+                // Apagado, para ver de un vistazo dónde se escribe.
+                child.painter().rect_filled(rect, 0, SURFACE.gamma_multiply(0.35));
+            }
+        }
+        for bar in &bars {
+            ui.painter().rect_filled(bar.line, 0, Color32::from_rgb(0x36, 0x38, 0x3e));
+            let response = ui.interact(grip(bar), ui.id().with(("split", id, bar.index)), Sense::click_and_drag());
+            if response.hovered() || response.dragged() {
+                ui.painter().rect_filled(bar.line.expand(0.5), 0, ACCENT);
+                ui.set_cursor_icon(if bar.down { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+            }
+            if response.double_clicked() {
+                actions.push(Action::Ratio(bar.index, 0.5));
+            } else if response.dragged()
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let at = (pos - bar.whole.min) / bar.whole.size();
+                actions.push(Action::Ratio(bar.index, if bar.down { at.y } else { at.x }));
+            }
+        }
+    }
+
+    /// Una consola o una nota, en su espacio.
+    fn pane(&mut self, ui: &mut Ui, id: Id, active: bool, overlay: bool) {
         if self.state.current().is_some_and(|s| s.notes) {
             match self.notes.get_mut(&id) {
-                Some(note) if !note.unreadable => note.show(ui, self.state.font_size, !overlay),
+                Some(note) if !note.unreadable => note.show(ui, self.state.font_size, active && !overlay),
                 note => {
                     let reason = note.and_then(|n| n.error.clone()).or(self.failed.get(&id).cloned());
                     let text = format!("No se pudo abrir la nota: {}", reason.unwrap_or_default());
@@ -1907,7 +2147,7 @@ impl App {
         };
 
         // Archivos arrastrados: se pega su ruta.
-        let dropped = ui.input(|i| i.raw.dropped_files.clone());
+        let dropped = if active { ui.input(|i| i.raw.dropped_files.clone()) } else { vec![] };
         let paths: Vec<String> =
             dropped.iter().filter_map(|f| f.path.as_ref()).map(|p| view::quote_path(&p.to_string_lossy())).collect();
         if !paths.is_empty() {
@@ -1915,7 +2155,7 @@ impl App {
             console.terminal.write(crate::keys::paste(&format!("{} ", paths.join(" ")), mode));
         }
 
-        view::show(ui, &mut console.terminal, &mut console.view, self.state.font_size, !overlay);
+        view::show(ui, &mut console.terminal, &mut console.view, self.state.font_size, active, active && !overlay);
     }
 
     /// Abre o cierra el cuadro que sugiere comandos para la consola a la vista.
@@ -1963,8 +2203,9 @@ impl App {
             return;
         }
         let title = match what {
-            Close::Tab(_) if written > 0 => "¿Cerrar esta nota?",
-            Close::Tab(_) => "¿Cerrar esta consola?",
+            Close::Unit(_) if tabs.len() > 1 => "¿Cerrar todos los paneles?",
+            Close::Tab(_) | Close::Unit(_) if written > 0 => "¿Cerrar esta nota?",
+            Close::Tab(_) | Close::Unit(_) => "¿Cerrar esta consola?",
             Close::Session(_) => "¿Cerrar esta sesión?",
             Close::Server(..) => "¿Detener este servidor?",
             Close::App => "¿Salir de lpac?",
@@ -2019,6 +2260,8 @@ impl App {
             self.confirm = None;
             if yes {
                 self.close(what, ctx);
+            } else {
+                self.updates.relaunch = false;
             }
         }
     }
@@ -2046,7 +2289,7 @@ impl App {
         self.servers.set_front(ctx.input(|i| i.focused));
         self.watch_starts(&ctx);
         let mut actions = Vec::new();
-        if self.confirm.is_none() && !self.hotkeys {
+        if self.confirm.is_none() && !self.hotkeys && !self.updates.open {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -2130,6 +2373,17 @@ impl App {
         self.search(&ctx, &mut actions);
         self.ask_dialog(&ctx);
         self.hotkeys = self.hotkeys && hotkeys::show(&ctx);
+        match self.updates.show(&ctx) {
+            Some(updates::Choice::Restart) => {
+                self.updates.relaunch = true;
+                self.ask_close(Close::App, &ctx);
+            },
+            Some(updates::Choice::Auto(on)) => {
+                self.state.updates = on;
+                self.dirty = true;
+            },
+            None => {},
+        }
         self.switcher(&ctx);
         self.confirm_dialog(&ctx);
         if !actions.is_empty() {
@@ -2175,6 +2429,7 @@ fn is_shortcut(key: Key, shift: bool, alt: bool) -> bool {
     match key {
         ArrowUp | ArrowDown | ArrowLeft | ArrowRight => alt,
         W | R | B => true,
+        D => !alt,
         P => shift,
         N => true,
         T | O | K | Q | M | H | S | I => !shift,
@@ -2311,6 +2566,12 @@ fn session_dot(ui: &Ui, c: Pos2, session: &Session, color: Color32) {
     }
 }
 
+fn split_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
+    let frame = Rect::from_center_size(c, vec2(11.0, 9.0));
+    ui.painter().rect_stroke(frame, 1.5, stroke, egui::StrokeKind::Middle);
+    ui.painter().vline(c.x, frame.y_range(), stroke);
+}
+
 fn note_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
     for (y, width) in [(-4.0, 12.0), (0.0, 12.0), (4.0, 7.0)] {
         ui.painter().hline(c.x - 6.0..=c.x - 6.0 + width, c.y + y, stroke);
@@ -2354,6 +2615,7 @@ pub fn chevron_icon(ui: &Ui, c: Pos2, collapsed: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::updates::Status;
     use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::index::{Column, Line, Point};
     use eframe::egui::{ImeEvent, Modifiers, RawInput};
@@ -3136,6 +3398,113 @@ mod tests {
         r.app.state.session_mut(session).unwrap().ssh = None;
         r.frame(vec![]);
         assert!(r.app.remotes.is_empty());
+    }
+
+    #[test]
+    fn panes_share_a_tab() {
+        let mut r = Rig::new("panes");
+        r.ready();
+        let tab = |r: &Rig| r.app.current_tab().unwrap();
+        let units = |r: &Rig| r.app.state.current().unwrap().units();
+        let left = tab(&r);
+        r.key(Key::D, Modifiers::COMMAND);
+        r.ready();
+        let right = tab(&r);
+        assert_eq!(units(&r), [vec![left, right]]);
+        // Se escribe solo en el panel en uso, y los dos siguen a la vista.
+        r.text("echo der''echa");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("derecha", |r| r.screen().contains("\nderecha"));
+        assert!(r.app.consoles[&left].terminal.dimensions().0 < 90);
+        r.click(TERMINAL - vec2(300.0, 0.0));
+        assert_eq!(tab(&r), left);
+        r.text("echo izq''uierda");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("izquierda", |r| r.screen().contains("\nizquierda"));
+        assert!(!r.screen().contains("derecha"));
+        // ⌥⌘→ y ⌘[ pasan de uno a otro; ⇧⌘D divide hacia abajo.
+        let option = Modifiers { alt: true, ..Modifiers::COMMAND };
+        r.key(Key::ArrowRight, option);
+        assert_eq!(tab(&r), right);
+        r.key(Key::OpenBracket, Modifiers::COMMAND);
+        assert_eq!(tab(&r), left);
+        r.key(Key::D, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.ready();
+        let below = tab(&r);
+        assert_eq!(units(&r), [vec![left, below, right]]);
+        // Ampliar muestra uno; moverse los vuelve a mostrar.
+        r.key(Key::Enter, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(r.app.visible(), [below]);
+        r.key(Key::ArrowUp, option);
+        assert_eq!((tab(&r), r.app.visible().len()), (left, 3));
+        // La línea se arrastra.
+        let before = r.app.consoles[&right].terminal.dimensions().0;
+        let middle = r.app.area.center().x;
+        r.drag(pos2(middle, 600.0), pos2(middle - 200.0, 600.0));
+        r.frame(vec![]);
+        assert!(r.app.consoles[&right].terminal.dimensions().0 > before + 15);
+        // Otra pestaña, y volver: sigue en el mismo panel.
+        r.key(Key::T, Modifiers::COMMAND);
+        r.ready();
+        assert_eq!(units(&r).len(), 2);
+        r.key(Key::Num1, Modifiers::COMMAND);
+        assert_eq!(tab(&r), left);
+        // Al reabrir quedan igual.
+        let saved = State::load(&r.path);
+        assert_eq!(saved.current().unwrap().units(), units(&r));
+        // ⌘W cierra solo el panel; al salir su programa, también.
+        r.key(Key::W, Modifiers::COMMAND);
+        assert_eq!((tab(&r), units(&r)[0].clone()), (below, vec![below, right]));
+        r.text("exit");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("exit", |r| units(r)[0] == [right]);
+        assert!(tab(&r) == right && r.app.state.current().unwrap().splits.is_empty());
+    }
+
+    #[test]
+    fn notes_side_by_side() {
+        let mut r = Rig::new("panes-notes");
+        r.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.frame(vec![]);
+        r.text("una");
+        let first = r.app.current_tab().unwrap();
+        r.key(Key::D, Modifiers::COMMAND);
+        r.frame(vec![]);
+        let second = r.app.current_tab().unwrap();
+        r.text("dos");
+        r.click(TERMINAL - vec2(300.0, 0.0));
+        r.frame(vec![]);
+        r.text(" más");
+        assert_eq!(r.app.current_tab(), Some(first));
+        assert_eq!((r.app.notes[&first].texts(), r.app.notes[&second].texts()), (vec!["una más"], vec!["dos"]));
+    }
+
+    #[test]
+    fn a_ready_update_waits_for_permission() {
+        let mut r = Rig::new("updates");
+        r.ready();
+        let has = |r: &Rig, text: &str| r.labels.iter().find(|l| l.0 == text).map(|l| l.1);
+        r.app.updates.set(Status::Ready("9.8.7".into()));
+        r.frame(vec![]);
+        r.frame(vec![]);
+        let row = has(&r, "lpac 9.8.7 está lista").unwrap();
+        r.text("sleep 60");
+        r.key(Key::Enter, Modifiers::NONE);
+        let tab = r.app.current_tab().unwrap();
+        r.wait("sleep", |r| r.app.busy(&[tab]) == 1);
+        r.click(row);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.app.updates.open && !r.app.quitting);
+        // Reiniciar pregunta por lo que corre; cancelar lo deja como estaba.
+        let restart = has(&r, "Reiniciar ahora").unwrap();
+        r.click(restart);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.app.confirm == Some(Close::App) && r.app.updates.relaunch && !r.app.quitting);
+        r.key(Key::Escape, Modifiers::NONE);
+        r.frame(vec![]);
+        assert!(r.app.confirm.is_none() && !r.app.updates.relaunch && !r.app.quitting);
     }
 
     #[test]

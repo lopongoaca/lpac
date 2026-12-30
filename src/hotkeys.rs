@@ -36,7 +36,18 @@ const LEFT: [Section; 2] = [
         ],
     ),
 ];
-const RIGHT: [Section; 3] = [
+const RIGHT: [Section; 4] = [
+    (
+        "Paneles",
+        &[
+            ("⌘D  ⇧⌘D", "Dividir a la derecha / abajo"),
+            ("⌥⌘← → ↑ ↓", "Ir al panel de ese lado"),
+            ("⌘[  ⌘]", "Anterior / siguiente"),
+            ("⌃⌘← → ↑ ↓", "Cambiar el tamaño"),
+            ("⇧⌘Enter", "Ampliar uno / ver todos"),
+            ("⌘W", "Cerrar el panel"),
+        ],
+    ),
     (
         "Notas",
         &[

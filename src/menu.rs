@@ -31,6 +31,11 @@ define_class!(
             (self.ivars())(Notice::Quit);
         }
 
+        #[unsafe(method(updates:))]
+        fn updates(&self, _sender: Option<&AnyObject>) {
+            (self.ivars())(Notice::Updates);
+        }
+
         #[unsafe(method(hotkeys:))]
         fn hotkeys(&self, _sender: Option<&AnyObject>) {
             (self.ivars())(Notice::Hotkeys);
@@ -61,6 +66,8 @@ pub fn install(on_choice: impl Fn(Notice) + 'static) -> Option<Menu> {
     let separate = || menu.addItem(&NSMenuItem::separatorItem(mtm));
     // El panel toma icono, nombre, versión y créditos del paquete.
     add("Acerca de lpac", sel!(orderFrontStandardAboutPanel:), "");
+    let updates = add("Buscar actualizaciones…", sel!(updates:), "");
+    unsafe { updates.setTarget(Some(&target)) };
     separate();
     let hotkeys = add("Atajos de teclado", sel!(hotkeys:), "");
     unsafe { hotkeys.setTarget(Some(&target)) };

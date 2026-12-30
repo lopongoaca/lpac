@@ -1,5 +1,5 @@
 #!/bin/sh
-# Arma, firma y notariza dist/lpac-<versión>-arm64.zip, listo para publicar.
+# Arma, firma y notariza dist/lpac-<versión>-arm64.dmg, listo para publicar.
 # Antes, una sola vez, hay que guardar las credenciales de Apple en el llavero:
 #   xcrun notarytool store-credentials lpac
 set -eu
@@ -11,22 +11,39 @@ if ! xcrun notarytool history --keychain-profile "$profile" >/dev/null; then
   echo "Si aún no existe: xcrun notarytool store-credentials $profile" >&2
   exit 1
 fi
+
+# `submit --wait` termina bien aunque Apple lo rechace: se mira el resultado.
+notarize() {
+  result=$(xcrun notarytool submit "$1" --keychain-profile "$profile" --wait --no-progress)
+  echo "$result"
+  case "$result" in
+    *"status: Accepted"*) ;;
+    *) echo "Apple no lo aceptó. El motivo: xcrun notarytool log <id> --keychain-profile $profile" >&2; exit 1 ;;
+  esac
+}
+
 LPAC_RELEASE=1 ./scripts/bundle.sh
 app="dist/lpac.app"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-zip="dist/lpac-$version-arm64.zip"
-rm -f "$zip"
-ditto -c -k --keepParent "$app" "$zip"
-# `submit --wait` termina bien aunque Apple la rechace: se mira el resultado.
-result=$(xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait)
-echo "$result"
-case "$result" in
-  *"status: Accepted"*) ;;
-  *) echo "Apple no la aceptó. El motivo: xcrun notarytool log <id> --keychain-profile $profile" >&2; rm -f "$zip"; exit 1 ;;
-esac
-# El comprobante se pega a la app, y el zip se rehace con él.
+dmg="dist/lpac-$version-arm64.dmg"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+rm -f "$dmg"
+
+# La app lleva su propio comprobante, para que abra sin internet.
+ditto -c -k --keepParent "$app" "$work/lpac.zip"
+notarize "$work/lpac.zip"
 xcrun stapler staple "$app"
-rm -f "$zip"
-ditto -c -k --keepParent "$app" "$zip"
+
+mkdir "$work/dmg"
+ditto "$app" "$work/dmg/lpac.app"
+ln -s /Applications "$work/dmg/Applications"
+hdiutil create -quiet -volname lpac -srcfolder "$work/dmg" -fs HFS+ -format UDZO "$work/lpac.dmg"
+identity=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p')
+codesign --force --timestamp --sign "$identity" "$work/lpac.dmg"
+notarize "$work/lpac.dmg"
+xcrun stapler staple "$work/lpac.dmg"
 spctl --assess --type execute --verbose "$app"
-shasum -a 256 "$zip"
+spctl --assess --type open --context context:primary-signature --verbose "$work/lpac.dmg"
+mv "$work/lpac.dmg" "$dmg"
+shasum -a 256 "$dmg"

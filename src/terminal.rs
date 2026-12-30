@@ -45,6 +45,8 @@ pub enum Notice {
     ClosedNotes,
     /// «Atajos de teclado» en el mismo menú.
     Hotkeys,
+    /// «Buscar actualizaciones» en el mismo menú.
+    Updates,
     Exit,
 }
 
