@@ -23,6 +23,7 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 - **Proyectos apagados**: bajo los servidores salen los proyectos abiertos que tienen un script de desarrollo en su `package.json`. ▶ lo levanta en una pestaña «servidor» de su sesión.
 - **lazygit**: si lanzas un comando que redacta el mensaje del commit y te vas a otra pestaña, avisa cuando el editor está listo para revisarlo. Nada más de lazygit avisa.
 - **Notificaciones**: si un agente termina o te necesita en una pestaña que no estás viendo, avisa macOS; un clic abre esa pestaña. Solo funcionan desde la app empaquetada.
+- **Comandos que no recuerdas**: escribe `# lo que quieres hacer` y Enter; Claude Code sugiere opciones y la que elijas queda escrita, sin ejecutarse. Se envían el pedido y si hay archivos como `package.json` en la carpeta.
 - **Notas**: ⇧⌘N abre una sesión de notas. Cada pestaña es una nota dividida en bloques, y se guarda sola en `~/Library/Application Support/elepe-console/notas`. Al cerrar una nota con texto, su archivo pasa a `notas/cerradas` con su título; se abre desde el menú *lpac → Abrir notas cerradas*. Cada bloque puede tener un lenguaje, que colorea su texto.
 - **Archivos**: ⇧⌘B muestra la carpeta de la consola activa. Doble clic abre el archivo en su propia ventana; ⌘S guarda y avisa si otro programa lo cambió mientras tanto.
 - **Abrir o cerrar todo**: los botones de puntas, sobre las sesiones y sobre los archivos. En los archivos no abre lo oculto ni lo generado (`node_modules`, `dist`…).

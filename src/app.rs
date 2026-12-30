@@ -2823,6 +2823,50 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_suggests_commands() {
+        let mut r = Rig::new("ask");
+        r.ready();
+        // Un `claude` de mentira, que además anota lo que le piden.
+        let dir = r.path.parent().unwrap().to_path_buf();
+        let fake = dir.join("claude");
+        let script = "#!/bin/sh\nfor a; do last=$a; done\necho \"$last\" > \"$(dirname \"$0\")/asked\"\n\
+            case $last in *lento*) sleep 30;; *chiste*) echo '## No es un comando.'; exit;; esac\n\
+            printf 'echo uno ## Primera\\nrm -rf X ## Ojo: borra\\necho \"a ## b\" ## Tercera\\nsobra\\n'\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        r.text(&format!("hash claude='{}'; clear", fake.display()));
+        r.key(Key::Enter, Modifiers::NONE);
+        std::thread::sleep(Duration::from_millis(300));
+
+        r.text("# listar directorio");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("opciones", |r| r.screen().contains("› 1  echo uno   Primera"));
+        assert!(r.screen().contains("  2  rm -rf X   Ojo: borra") && !r.screen().contains("sobra"));
+        assert!(std::fs::read_to_string(dir.join("asked")).unwrap().starts_with("Pedido: listar directorio\n"));
+        r.key(Key::ArrowDown, Modifiers::NONE);
+        r.wait("bajar", |r| r.screen().contains("› 2  rm"));
+        r.key(Key::ArrowUp, Modifiers::NONE);
+        r.wait("subir", |r| r.screen().contains("› 1  echo"));
+        // Elegir la escribe; hace falta otro Enter para ejecutarla.
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("escrita", |r| r.screen().contains("echo uno") && !r.screen().contains("Primera"));
+        assert!(!r.screen().lines().any(|l| l.trim() == "uno"));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("ejecutada", |r| r.screen().lines().any(|l| l.trim() == "uno"));
+
+        // Cancelar mientras busca deja lo escrito.
+        r.text("# lento");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("busca", |r| r.screen().contains("Buscando comandos"));
+        r.key(Key::Escape, Modifiers::NONE);
+        r.wait("cancela", |r| !r.screen().contains("Buscando") && r.screen().contains("# lento"));
+        r.key(Key::U, Modifiers::CTRL);
+        r.text("# chiste");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("motivo", |r| r.screen().contains("No es un comando."));
+    }
+
+    #[test]
     fn notes_export_as_text() {
         let mut r = Rig::new("export");
         r.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
