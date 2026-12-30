@@ -1,8 +1,10 @@
 mod agent;
 mod app;
+mod ask;
 mod editor;
 mod files;
 mod glyphs;
+mod hotkeys;
 mod keys;
 #[cfg(target_os = "macos")]
 mod lazygit;
@@ -13,6 +15,7 @@ mod notify;
 mod palette;
 mod restore;
 mod servers;
+mod ssh;
 mod syntax;
 mod terminal;
 mod theme;

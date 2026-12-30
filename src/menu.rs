@@ -31,6 +31,11 @@ define_class!(
             (self.ivars())(Notice::Quit);
         }
 
+        #[unsafe(method(hotkeys:))]
+        fn hotkeys(&self, _sender: Option<&AnyObject>) {
+            (self.ivars())(Notice::Hotkeys);
+        }
+
         #[unsafe(method(closedNotes:))]
         fn closed_notes(&self, _sender: Option<&AnyObject>) {
             (self.ivars())(Notice::ClosedNotes);
@@ -57,6 +62,8 @@ pub fn install(on_choice: impl Fn(Notice) + 'static) -> Option<Menu> {
     // El panel toma icono, nombre, versión y créditos del paquete.
     add("Acerca de lpac", sel!(orderFrontStandardAboutPanel:), "");
     separate();
+    let hotkeys = add("Atajos de teclado", sel!(hotkeys:), "");
+    unsafe { hotkeys.setTarget(Some(&target)) };
     let closed = add("Abrir notas cerradas", sel!(closedNotes:), "");
     unsafe { closed.setTarget(Some(&target)) };
     separate();

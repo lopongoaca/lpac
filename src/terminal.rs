@@ -43,6 +43,8 @@ pub enum Notice {
     Quit,
     /// «Notas cerradas» en el mismo menú.
     ClosedNotes,
+    /// «Atajos de teclado» en el mismo menú.
+    Hotkeys,
     Exit,
 }
 
@@ -333,6 +335,19 @@ impl Terminal {
     }
 
     /// Texto automático de la pestaña.
+    /// Se está dentro de un servidor.
+    pub fn is_remote(&self) -> bool {
+        self.program.as_deref() == Some("ssh")
+    }
+
+    /// Carpeta donde está el `ssh` que corre aquí, si su título la dice.
+    pub fn remote_dir(&self) -> Option<&str> {
+        if !self.is_remote() {
+            return None;
+        }
+        crate::ssh::title_dir(self.title.as_deref()?)
+    }
+
     pub fn label(&self) -> &str {
         match &self.program {
             Some(program) => self.title.as_deref().unwrap_or(program),

@@ -173,6 +173,20 @@ fn is_safe(line: &str) -> bool {
         "claude" => args.is_empty(),
         "lazygit" | "lazydocker" | "gitui" | "tig" | "vim" | "nvim" | "vi" | "nano" | "hx" | "less" | "man"
         | "top" | "htop" | "btop" | "yazi" | "ranger" | "nnn" | "k9s" => true,
+        "ssh" => {
+            // Solo entrar: sin comando remoto ni opciones que ejecuten algo aquí.
+            let mut rest = args.iter();
+            let mut host = None;
+            while let Some(a) = rest.next() {
+                match *a {
+                    "-4" | "-6" | "-A" | "-C" | "-q" | "-t" | "-v" => {},
+                    "-p" | "-i" | "-l" | "-J" => drop(rest.next()),
+                    a if host.is_none() && crate::ssh::valid(a) => host = Some(a),
+                    _ => return false,
+                }
+            }
+            host.is_some()
+        },
         "tail" => args.iter().any(|a| matches!(*a, "-f" | "-F")),
         "pnpm" | "npm" | "yarn" | "bun" => {
             // Salta opciones como `--filter web` o `-C carpeta`.
@@ -275,12 +289,17 @@ mod tests {
             "bun run --hot dev",
             "nvim src/main.rs",
             "tail -f log.txt",
+            "ssh web",
+            "ssh -p 2222 -i ~/.ssh/id root@10.0.0.1",
             "claude",
         ] {
             assert!(plan_line(line).go, "{line}");
         }
         for line in [
             "git push",
+            "ssh web reboot",
+            "ssh -o ProxyCommand=x web",
+            "ssh -p 22",
             "vercel --prod",
             "pnpm run deploy",
             "pnpm i",

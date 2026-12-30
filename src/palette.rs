@@ -17,6 +17,8 @@ const ROW: f32 = 28.0;
 pub struct Entry {
     pub session: Id,
     pub tab: Option<usize>,
+    /// Servidor sin sesión abierta; `session` no cuenta.
+    pub host: Option<String>,
     pub title: String,
     pub detail: String,
     pub color: Color32,
@@ -43,6 +45,7 @@ pub enum Outcome {
     Open,
     Close,
     Pick(Id, Option<usize>, Option<Place>),
+    Connect(String),
 }
 
 /// Minúsculas y sin tildes, para que "sesion" encuentre "Sesión".
@@ -127,7 +130,7 @@ impl Palette {
                     let edit = TextEdit::singleline(&mut self.query)
                         .id(UiId::new("palette-query"))
                         .font(theme::ui(13.5))
-                        .hint_text("Buscar sesiones y notas…")
+                        .hint_text("Buscar sesiones, notas y servidores…")
                         .frame(Frame::NONE.inner_margin(6))
                         .desired_width(width);
                     let response = ui.add(edit);
@@ -153,6 +156,7 @@ impl Palette {
                     };
                     let hits = &self.hits;
                     let pick = |i: usize| match found.get(i) {
+                        Some(Entry { host: Some(host), .. }) => Some(Outcome::Connect(host.clone())),
                         Some(e) => Some(Outcome::Pick(e.session, e.tab, None)),
                         None => hits
                             .get(i - found.len())
@@ -229,6 +233,7 @@ mod tests {
         let e = |session, tab, title: &str, detail: &str| Entry {
             session,
             tab,
+            host: None,
             title: title.into(),
             detail: detail.into(),
             color: Color32::WHITE,

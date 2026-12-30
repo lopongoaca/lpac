@@ -24,6 +24,8 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 - **lazygit**: si lanzas un comando que redacta el mensaje del commit y te vas a otra pestaña, avisa cuando el editor está listo para revisarlo. Nada más de lazygit avisa.
 - **Notificaciones**: si un agente termina o te necesita en una pestaña que no estás viendo, avisa macOS; un clic abre esa pestaña. Solo funcionan desde la app empaquetada.
 - **Comandos que no recuerdas**: escribe `# lo que quieres hacer` y Enter; Claude Code sugiere opciones y la que elijas queda escrita, sin ejecutarse. Se envían el pedido y si hay archivos como `package.json` en la carpeta.
+- **SSH**: los servidores de `~/.ssh/config` salen en esa misma lista y en ⇧⌘P. Un clic entra en una sesión propia, donde cada consola nueva también se conecta; al reabrir la app se vuelve a conectar.
+- **Archivos de un servidor**: en una sesión ssh, ⇧⌘B muestra los del servidor (hace falta entrar con llave). Sigue los `cd` si el servidor pone la carpeta en el título, como Debian y Ubuntu. Al guardar comprueba que nadie más lo haya cambiado y deja una copia de lo anterior en `~/.lpac-copias`, en el servidor.
 - **Notas**: ⇧⌘N abre una sesión de notas. Cada pestaña es una nota dividida en bloques, y se guarda sola en `~/Library/Application Support/elepe-console/notas`. Al cerrar una nota con texto, su archivo pasa a `notas/cerradas` con su título; se abre desde el menú *lpac → Abrir notas cerradas*. Cada bloque puede tener un lenguaje, que colorea su texto.
 - **Archivos**: ⇧⌘B muestra la carpeta de la consola activa. Doble clic abre el archivo en su propia ventana; ⌘S guarda y avisa si otro programa lo cambió mientras tanto.
 - **Abrir o cerrar todo**: los botones de puntas, sobre las sesiones y sobre los archivos. En los archivos no abre lo oculto ni lo generado (`node_modules`, `dist`…).
@@ -44,6 +46,7 @@ La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-conso
 | ⌥⌘↑ ↓ | Cambiar de sesión |
 | ⌘R / ⇧⌘R | Renombrar consola / sesión |
 | ⇧⌘P | Buscar sesiones, consolas y texto dentro de las notas |
+| ⌘I | Sugerir comandos para la consola a la vista, también en un servidor |
 | ⌘B / ⇧⌘B | Mostrar u ocultar sesiones / archivos |
 | ⌘+ ⌘- ⌘0 | Tamaño de letra |
 | ⌘K | Limpiar |
@@ -68,6 +71,9 @@ En las notas, los atajos de bloques son los de Heynote:
 - `app.rs`: barra lateral, pestañas, atajos y diálogos (egui + OpenGL).
 - `files.rs`, `editor.rs`, `palette.rs`: explorador, ventanas de edición y buscador.
 - `agent.rs`, `lazygit.rs`: estado de los agentes de IA y de lazygit.
+- `ask.rs`: cuadro que sugiere comandos (⌘I).
+- `hotkeys.rs`: lista de atajos del menú; hay que actualizarla con esta tabla.
+- `ssh.rs`: servidores guardados en `~/.ssh/config` y acceso a sus archivos.
 - `servers.rs`: servidores en marcha, consultados con `lsof` en un hilo aparte.
 - `menu.rs`: menú de la app y «Acerca de».
 - `notify.rs`: notificaciones de macOS.

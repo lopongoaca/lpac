@@ -13,14 +13,17 @@ use eframe::egui::{
 };
 
 use crate::agent::Agent;
+use crate::ask::{self, Ask};
 use crate::editor::Editor;
 use crate::files::{self, Files};
+use crate::hotkeys;
 use crate::model::{Session, Id, State, short_path};
 use crate::notify::{self, Message, Notifier};
 use crate::notes::{self, Note};
 use crate::restore::{self, Hooks, Running};
 use crate::palette::{Entry, Hit, Outcome, Palette};
 use crate::servers::{self, Project, Server, Servers};
+use crate::ssh::{self, Host, Link};
 use crate::terminal::{Notice, Terminal};
 use crate::theme::{self, ACCENT, CHROME, HOVER, SELECTED, SURFACE, TEXT, TEXT_DIM, TEXT_MID};
 use crate::view::{self, View};
@@ -111,6 +114,8 @@ enum Action {
     Export(Item),
     /// Muestra en Finder la carpeta de notas cerradas.
     ClosedNotes,
+    /// Entra a un servidor por ssh, en su propia sesión.
+    Connect(String),
     NewSessionAt(PathBuf),
     AskCloseSession(Id),
     NewTab,
@@ -162,6 +167,8 @@ pub struct App {
     /// Consolas con programas por relanzar desde la última vez.
     pending: Vec<Id>,
     files: Files,
+    /// Explorador de cada servidor con sesión abierta.
+    remotes: HashMap<String, Files>,
     servers: Servers,
     switch: Option<Switch>,
     /// Desde cuándo está ⌃ sostenido, sin otra tecla.
@@ -171,8 +178,17 @@ pub struct App {
     running: Vec<(Id, restore::Running)>,
     /// Comando que debe correr una consola al abrirse.
     commands: HashMap<Id, String>,
+    /// Servidores de `~/.ssh/config`.
+    hosts: Vec<Host>,
     editors: Vec<(PathBuf, Arc<Mutex<Editor>>)>,
     palette: Option<Palette>,
+    /// Cuadro para pedir comandos (⌘I).
+    ask: Option<Ask>,
+    systems: ask::Systems,
+    /// Otro `claude`, para las pruebas.
+    claude: Option<PathBuf>,
+    /// Lista de atajos a la vista.
+    hotkeys: bool,
     title: String,
     notifier: Option<Notifier>,
     #[cfg(target_os = "macos")]
@@ -249,15 +265,21 @@ impl App {
             hooks,
             pending,
             files: Files::default(),
+            remotes: HashMap::new(),
             switch: None,
             control: None,
             starts: vec![],
             running: vec![],
             commands: HashMap::new(),
+            hosts: if cfg!(test) { vec![] } else { ssh::hosts() },
             // Las pruebas ponen su propia lista.
             servers: if cfg!(test) { Servers::default() } else { Servers::watch(ctx) },
             editors: Vec::new(),
             palette: None,
+            ask: None,
+            systems: Default::default(),
+            claude: None,
+            hotkeys: false,
             title: String::new(),
             notifier,
             #[cfg(target_os = "macos")]
@@ -377,6 +399,11 @@ impl App {
                 Notice::Copy(text) => ctx.copy_text(text),
                 Notice::Open => self.open_tab(id, ctx),
                 Notice::Quit => self.ask_close(Close::App, ctx),
+                Notice::Hotkeys => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.hotkeys = true;
+                },
                 Notice::ClosedNotes => self.apply(Action::ClosedNotes, ctx),
                 Notice::Exit => {
                     if self.consoles.contains_key(&id) {
@@ -552,6 +579,7 @@ impl App {
                 }
             },
             Action::Export(item) => self.export(item),
+            Action::Connect(alias) => self.connect(&alias, ctx),
             Action::ClosedNotes => {
                 let dir = notes::closed_dir(&self.path.with_file_name("notas"));
                 // Sin ninguna cerrada todavía no existe.
@@ -566,6 +594,10 @@ impl App {
                 Some(id) => {
                     self.state.add_tab(id);
                     self.load_notes();
+                    let alias = self.state.session(id).and_then(|s| s.ssh.clone());
+                    if let (Some(alias), Some(tab)) = (alias, self.current_tab()) {
+                        self.commands.insert(tab, ssh::command(&alias));
+                    }
                 },
                 None => self.apply(Action::NewSession(None), ctx),
             },
@@ -722,8 +754,10 @@ impl App {
                 (Key::B, false, _) => actions.push(Action::ToggleSidebar),
                 (Key::B, true, _) => actions.push(Action::ToggleFiles),
                 (Key::P, ..) => {
+                    self.ask = None;
                     self.palette = if self.palette.is_none() { Some(Palette::default()) } else { None };
                 },
+                (Key::I, ..) => self.toggle_ask(),
                 (Key::W, true, _) => actions.extend(self.state.active.map(Action::AskCloseSession)),
                 (Key::W, false, _) => actions.extend(match self.current_tab() {
                     Some(tab) => Some(Action::AskCloseTab(tab)),
@@ -826,7 +860,7 @@ impl App {
                         }
                         let color = theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1;
                         let dot = rect.left_center() + vec2(12.0, 0.0);
-                        ui.painter().rect_filled(Rect::from_center_size(dot, vec2(7.0, 7.0)), 2, color);
+                        session_dot(ui, dot, s, color);
                         let split = rect.left() + rect.width() * 0.65;
                         let title = Rect::from_min_max(pos2(rect.left() + 24.0, rect.top()), pos2(split, rect.bottom()));
                         clipped(ui, title, &s.title(), theme::ui(12.5), if selected { TEXT } else { TEXT_MID });
@@ -919,14 +953,18 @@ impl App {
         for id in self.state.visual_order() {
             let Some(s) = self.state.session(id) else { continue };
             let color = theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1;
-            let cwd = if s.notes { "Notas".into() } else { short_path(s.tabs.get(s.active).map_or(&s.cwd, |t| &t.cwd)) };
+            let cwd = if s.notes { "Notas".into() } else if s.ssh.is_some() { "ssh".into() } else { short_path(s.tabs.get(s.active).map_or(&s.cwd, |t| &t.cwd)) };
             let group = self.state.groups.iter().find(|g| Some(g.id) == s.group);
             let detail = group.map_or(cwd.clone(), |g| format!("{} · {cwd}", g.name));
-            entries.push(Entry { session: id, tab: None, title: s.title(), detail, color });
+            entries.push(Entry { session: id, tab: None, title: s.title(), detail, color, host: None });
             for (i, tab) in s.tabs.iter().enumerate() {
                 let title = self.tab_label(tab.id);
-                entries.push(Entry { session: id, tab: Some(i), title, detail: s.title(), color });
+                entries.push(Entry { session: id, tab: Some(i), title, detail: s.title(), color, host: None });
             }
+        }
+        for h in self.hosts.iter().filter(|h| self.host_session(&h.alias).is_none()) {
+            let detail = format!("ssh · {}", h.about);
+            entries.push(Entry { session: 0, tab: None, title: h.alias.clone(), detail, color: TEXT_DIM, host: Some(h.alias.clone()) });
         }
         let find = |words: &[&str]| {
             let mut hits = Vec::new();
@@ -946,6 +984,7 @@ impl App {
         match palette.show(ctx, &entries, find) {
             Outcome::Open => self.palette = Some(palette),
             Outcome::Close => ctx.request_repaint(),
+            Outcome::Connect(alias) => actions.push(Action::Connect(alias)),
             Outcome::Pick(session, tab, place) => {
                 let id = tab.and_then(|t| Some(self.state.session(session)?.tabs.get(t)?.id));
                 if let (Some(place), Some(note)) = (place, id.and_then(|id| self.notes.get_mut(&id))) {
@@ -1041,10 +1080,10 @@ impl App {
     fn server_list(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let list = self.servers.list();
         let idle = self.servers.idle();
-        if list.is_empty() && idle.is_empty() {
+        if list.is_empty() && idle.is_empty() && self.hosts.is_empty() {
             return;
         }
-        let rows = if self.state.servers_collapsed { 0 } else { (list.len() + idle.len()).min(SERVERS) };
+        let rows = if self.state.servers_collapsed { 0 } else { (list.len() + idle.len()).min(SERVERS) + self.hosts.len().min(4) };
         let height = 1.0 + HEAD + 4.0 + rows as f32 * SERVER + 6.0;
         Panel::bottom("servers")
             .frame(Frame::NONE.fill(CHROME))
@@ -1073,9 +1112,78 @@ impl App {
                         for project in &idle {
                             self.project_row(ui, project, actions);
                         }
+                        for host in &self.hosts {
+                            self.host_row(ui, host, actions);
+                        }
                     });
                 }
             });
+    }
+
+    fn host_session(&self, alias: &str) -> Option<&Session> {
+        self.state.sessions.iter().find(|s| s.ssh.as_deref() == Some(alias))
+    }
+
+    /// Pestaña de la sesión de un servidor que está conectada.
+    fn connected(&self, session: &Session) -> Option<Id> {
+        let busy = |t: &Id| self.consoles.get(t).is_some_and(|c| c.terminal.is_busy());
+        session.tabs.iter().map(|t| t.id).find(busy)
+    }
+
+    /// Va a la sesión de un servidor, o la crea. Si la conexión se cerró, vuelve a entrar.
+    fn connect(&mut self, alias: &str, ctx: &egui::Context) {
+        if !ssh::valid(alias) {
+            return;
+        }
+        let command = ssh::command(alias);
+        self.dirty = true;
+        let Some(session) = self.host_session(alias).cloned() else {
+            let id = self.state.add_session(dirs::home_dir().unwrap_or_else(|| "/".into()), None);
+            if let Some(s) = self.state.session_mut(id) {
+                s.name = Some(alias.to_owned());
+                s.ssh = Some(alias.to_owned());
+                self.commands.insert(s.tabs[0].id, command);
+            }
+            return;
+        };
+        if let Some(tab) = self.connected(&session) {
+            return self.open_tab(tab, ctx);
+        }
+        self.apply(Action::Select(session.id), ctx);
+        let Some(tab) = session.tabs.get(session.active) else { return self.apply(Action::NewTab, ctx) };
+        match self.consoles.get(&tab.id) {
+            Some(c) => c.terminal.write(format!("\x15{command}\r")),
+            // Al reabrir la app aún no se ha lanzado: respeta lo que tenía.
+            None if tab.run.is_none() => drop(self.commands.insert(tab.id, command)),
+            None => {},
+        }
+    }
+
+    /// Servidor guardado: un clic entra.
+    fn host_row(&self, ui: &mut Ui, host: &Host, actions: &mut Vec<Action>) {
+        let session = self.host_session(&host.alias);
+        let on = session.is_some_and(|s| self.connected(s).is_some());
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), SERVER), Sense::click());
+        let row = rect.shrink2(vec2(8.0, 0.5));
+        if response.hovered() {
+            ui.painter().rect_filled(row, 6, HOVER);
+        }
+        let color = session.map_or(TEXT_DIM, |s| theme::SESSION_COLORS[s.color % theme::SESSION_COLORS.len()].1);
+        let dot = Rect::from_center_size(pos2(row.left() + 12.0, row.center().y), vec2(6.0, 6.0));
+        if on {
+            ui.painter().rect_filled(dot, 2, color);
+        } else {
+            let stroke = Stroke::new(1.0, color.gamma_multiply(0.6));
+            ui.painter().rect_stroke(dot, 2, stroke, egui::StrokeKind::Middle);
+        }
+        let tag = pos2(row.right() - 10.0, row.center().y);
+        let tag = ui.painter().text(tag, Align2::RIGHT_CENTER, "ssh", theme::ui(10.5), TEXT_DIM);
+        let label = Rect::from_min_max(pos2(row.left() + 23.0, row.top()), pos2(tag.left() - 6.0, row.bottom()));
+        clipped(ui, label, &host.alias, theme::ui(11.5), if on { TEXT_MID } else { TEXT_DIM });
+        let state = if on { "Conectado: clic para ir" } else { "Clic para conectar" };
+        if response.on_hover_text(format!("{state}\n{}", host.about)).clicked() {
+            actions.push(Action::Connect(host.alias.clone()));
+        }
     }
 
     /// Sesión donde está abierto un proyecto; si hay varias, la que se está viendo.
@@ -1373,11 +1481,15 @@ impl App {
                 ui.painter().hline(x..=x + width, dot.center().y + y, Stroke::new(1.4, color));
             }
         } else {
-            ui.painter().rect_filled(dot, 2, color);
+            session_dot(ui, dot.center(), &session, color);
         }
 
         let count = if session.tabs.len() > 1 { session.tabs.len() } else { 0 };
-        let end = self.marks(ui, row, id, &self.session_tabs(id), count);
+        let mut end = self.marks(ui, row, id, &self.session_tabs(id), count);
+        if session.ssh.is_some() {
+            let tag = pos2(end - 2.0, row.center().y);
+            end = ui.painter().text(tag, Align2::RIGHT_CENTER, "ssh", theme::ui(10.5), TEXT_DIM).left() - 6.0;
+        }
         let label = Rect::from_min_max(pos2(left + 23.0, row.top()), pos2(end, row.bottom()));
         if self.renaming(ui, Item::Session(id), label) {
             return;
@@ -1766,6 +1878,8 @@ impl App {
         };
 
         let overlay = self.palette.is_some()
+            || self.ask.is_some()
+            || self.hotkeys
             || self.rename.is_some() || self.confirm.is_some() || egui::Popup::is_any_open(ui.ctx());
         if self.state.current().is_some_and(|s| s.notes) {
             match self.notes.get_mut(&id) {
@@ -1802,6 +1916,34 @@ impl App {
         }
 
         view::show(ui, &mut console.terminal, &mut console.view, self.state.font_size, !overlay);
+    }
+
+    /// Abre o cierra el cuadro que sugiere comandos para la consola a la vista.
+    fn toggle_ask(&mut self) {
+        self.palette = None;
+        if self.ask.take().is_some() {
+            return;
+        }
+        let Some((session, tab)) = self.state.current().and_then(|s| Some((s, s.tabs.get(s.active)?))) else { return };
+        let Some(console) = self.consoles.get(&tab.id) else { return };
+        let place = ask::place(&tab.cwd, console.terminal.is_remote(), session.ssh.as_deref());
+        self.ask = Some(Ask::new(tab.id, place, self.claude.clone(), self.systems.clone()));
+    }
+
+    fn ask_dialog(&mut self, ctx: &egui::Context) {
+        // Es para una consola: si se cambia de pestaña ya no aplica.
+        let tab = self.current_tab();
+        let Some(mut ask) = self.ask.take().filter(|a| Some(a.tab) == tab) else { return };
+        match ask.show(ctx) {
+            ask::Outcome::Open => self.ask = Some(ask),
+            ask::Outcome::Close => ctx.request_repaint(),
+            ask::Outcome::Write(command) => {
+                if let Some(c) = self.consoles.get(&ask.tab) {
+                    c.terminal.write(command);
+                }
+                ctx.request_repaint();
+            },
+        }
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -1904,7 +2046,7 @@ impl App {
         self.servers.set_front(ctx.input(|i| i.focused));
         self.watch_starts(&ctx);
         let mut actions = Vec::new();
-        if self.confirm.is_none() {
+        if self.confirm.is_none() && !self.hotkeys {
             self.shortcuts(&ctx, &mut actions);
         }
 
@@ -1921,17 +2063,45 @@ impl App {
                 self.dirty = true;
             }
         }
+        let back = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(true))));
+        if back && !cfg!(test) {
+            self.hosts = ssh::hosts();
+        }
+        if !self.remotes.is_empty() {
+            self.remotes.retain(|h, _| self.state.sessions.iter().any(|s| s.ssh.as_deref() == Some(h)));
+            let opened: Vec<_> = self.remotes.values_mut().filter_map(Files::poll).collect();
+            for (link, file, text) in opened {
+                let path = PathBuf::from(format!("{}:{}", link.host, file.display()));
+                if self.editors.iter().any(|(p, _)| *p == path) {
+                    ctx.send_viewport_cmd_to(editor_id(&path), ViewportCommand::Focus);
+                    continue;
+                }
+                let editor = Editor::remote(link, &file, &path, text);
+                self.editors.push((path, Arc::new(Mutex::new(editor))));
+            }
+        }
         if self.state.files {
             let root = self.state.current().map(|s| s.tabs.get(s.active).map_or(&s.cwd, |t| &t.cwd).clone());
-            if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(true)))) {
+            let host = self.state.current().and_then(|s| s.ssh.clone());
+            if back {
                 self.files.refresh();
+                if let Some(files) = host.as_ref().and_then(|h| self.remotes.get_mut(h)) {
+                    files.refresh();
+                }
             }
             let panel = Panel::right("files")
                 .frame(Frame::NONE.fill(CHROME))
                 .show_separator_line(false)
                 .default_size(self.state.files_width)
                 .size_range(150.0..=600.0)
-                .show(ui, |ui| root.and_then(|root| self.files.show(ui, &root)));
+                .show(ui, |ui| {
+                    let Some(host) = host else { return self.files.show(ui, &root?) };
+                    let dir = self.current_tab().and_then(|t| self.consoles.get(&t)).and_then(|c| c.terminal.remote_dir());
+                    let files = self.remotes.entry(host).or_insert_with_key(|h| Files::remote(Link::new(h), &ctx));
+                    files.follow(dir);
+                    files.show_remote(ui);
+                    None
+                });
             actions.extend(panel.inner.map(Action::OpenFile));
             let width = panel.response.rect.width();
             if (width - self.state.files_width).abs() > 0.5 {
@@ -1958,6 +2128,8 @@ impl App {
         self.poll_consoles(&ctx);
         self.watch_agents(&ctx);
         self.search(&ctx, &mut actions);
+        self.ask_dialog(&ctx);
+        self.hotkeys = self.hotkeys && hotkeys::show(&ctx);
         self.switcher(&ctx);
         self.confirm_dialog(&ctx);
         if !actions.is_empty() {
@@ -2005,7 +2177,7 @@ fn is_shortcut(key: Key, shift: bool, alt: bool) -> bool {
         W | R | B => true,
         P => shift,
         N => true,
-        T | O | K | Q | M | H | S => !shift,
+        T | O | K | Q | M | H | S | I => !shift,
         Plus | Equals | Minus | Num0 => true,
         _ => digit(key).is_some(),
     }
@@ -2124,6 +2296,19 @@ fn browse_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
     let p = |x: f32, y: f32| c + vec2(x, y);
     ui.painter().line_segment([p(-3.5, 3.5), p(3.5, -3.5)], stroke);
     ui.painter().add(egui::Shape::line(vec![p(-1.5, -3.5), p(3.5, -3.5), p(3.5, 1.5)], stroke));
+}
+
+/// El cuadro de una sesión; las de un servidor llevan dos equipos apilados.
+fn session_dot(ui: &Ui, c: Pos2, session: &Session, color: Color32) {
+    if session.ssh.is_none() {
+        ui.painter().rect_filled(Rect::from_center_size(c, vec2(7.0, 7.0)), 2, color);
+        return;
+    }
+    for y in [-2.75, 2.75] {
+        let unit = Rect::from_center_size(c + vec2(0.0, y), vec2(11.0, 4.5));
+        ui.painter().rect_filled(unit, 1, color);
+        ui.painter().circle_filled(unit.left_center() + vec2(2.5, 0.0), 0.9, CHROME);
+    }
 }
 
 fn note_icon(ui: &Ui, c: Pos2, stroke: Stroke) {
@@ -2864,6 +3049,150 @@ mod tests {
         r.text("# chiste");
         r.key(Key::Enter, Modifiers::NONE);
         r.wait("motivo", |r| r.screen().contains("No es un comando."));
+    }
+
+    #[test]
+    fn saved_servers_open_as_sessions() {
+        let mut r = Rig::new("ssh");
+        r.ready();
+        r.app.hosts = vec![Host { alias: "web-prueba".into(), about: "root@10.0.0.1".into() }];
+        // Un `ssh` de mentira en cada consola: nunca sale a la red.
+        let dir = r.path.parent().unwrap().to_path_buf();
+        let fake = dir.join("ssh");
+        std::fs::write(&fake, "#!/bin/sh\necho dentro de $1; read x; echo fuera\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        let command = format!("{} web-prueba", fake.display());
+        let before = r.app.state.sessions.len();
+        let at = r.find("web-prueba");
+        r.frame(vec![Event::PointerMoved(at)]);
+        r.button(at, PointerButton::Primary, true);
+        // Se cambia el comando antes de que se lance la consola.
+        r.app.apply(Action::Connect("web-prueba".into()), &r.ctx.clone());
+        let tab = r.app.current_tab().unwrap();
+        assert_eq!(r.app.commands.insert(tab, command.clone()).as_deref(), Some("ssh web-prueba"));
+        let s = r.app.state.current().unwrap();
+        assert_eq!((s.title().as_str(), s.ssh.as_deref()), ("web-prueba", Some("web-prueba")));
+        r.wait("entra", |r| r.screen().contains("dentro de web-prueba"));
+        r.wait("conectado", |r| r.app.connected(r.app.state.current().unwrap()) == Some(tab));
+
+        // Volver a pedirlo desde otra sesión lleva a la misma.
+        let first = r.app.state.sessions[0].id;
+        r.app.apply(Action::Select(first), &r.ctx.clone());
+        r.app.apply(Action::Connect("web-prueba".into()), &r.ctx.clone());
+        assert_eq!((r.app.current_tab(), r.app.state.sessions.len()), (Some(tab), before + 1));
+
+        // Otra consola de la sesión también entra al servidor.
+        r.app.apply(Action::NewTab, &r.ctx.clone());
+        let second = r.app.current_tab().unwrap();
+        assert_eq!(r.app.commands.insert(second, "true".into()).as_deref(), Some("ssh web-prueba"));
+        // Un nombre raro no llega a la línea de comandos.
+        r.app.apply(Action::Connect("x; rm".into()), &r.ctx.clone());
+        assert_eq!(r.app.state.sessions.len(), before + 1);
+        // En el buscador no se repite: ya tiene sesión.
+        r.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.text("web-prueba");
+        r.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(r.app.state.current().unwrap().ssh.as_deref(), Some("web-prueba"));
+    }
+
+    #[test]
+    fn shows_the_files_of_a_server() {
+        let mut r = Rig::new("remote-files");
+        r.ready();
+        let home = r.path.parent().unwrap().join("casa");
+        let link = ssh::fake(&home);
+        std::fs::create_dir_all(home.join("sitio/dentro")).unwrap();
+        std::fs::write(home.join("sitio/app.conf"), "puerto 80").unwrap();
+        // Un título como el que pone Ubuntu.
+        // La conexión es un `sleep`: nada sale a la red.
+        let go = |dir: &str| format!("printf '\\e]0;root@web: {dir}\\a'; ssh -F none -o ProxyCommand='sleep 60' web");
+        let session = r.app.state.active.unwrap();
+        r.app.state.session_mut(session).unwrap().ssh = Some("web".into());
+        r.app.remotes.insert("web".into(), Files::remote(link, &r.ctx));
+        r.app.state.files = true;
+        let has = |r: &Rig, name: &str| r.labels.iter().any(|l| l.0 == name);
+        r.wait("casa", |r| has(r, "sitio") && has(r, "web:casa"));
+        r.text(&go("~/sitio"));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("sigue el cd", |r| has(r, "web:sitio") && has(r, "app.conf") && !has(r, "sitio"));
+
+        let at = r.find("app.conf");
+        r.click(at);
+        r.click(at);
+        r.wait("abre", |r| r.app.editors.len() == 1);
+        assert!(r.app.editors[0].0.to_str().unwrap().ends_with("casa/sitio/app.conf"));
+        assert!(r.app.editors[0].0.to_str().unwrap().starts_with("web:/"));
+        // Una carpeta se pide al abrirla, y al actualizar llega lo nuevo.
+        std::fs::write(home.join("sitio/dentro/hondo.txt"), "").unwrap();
+        let at = r.find("dentro");
+        r.click(at);
+        r.wait("carpeta", |r| has(r, "hondo.txt"));
+        std::fs::write(home.join("sitio/nuevo.txt"), "").unwrap();
+        r.app.remotes.get_mut("web").unwrap().refresh();
+        r.wait("actualiza", |r| has(r, "nuevo.txt") && has(r, "hondo.txt"));
+        // Al cerrar la sesión se olvida.
+        r.app.state.session_mut(session).unwrap().ssh = None;
+        r.frame(vec![]);
+        assert!(r.app.remotes.is_empty());
+    }
+
+    #[test]
+    fn asks_for_commands_in_any_console() {
+        let mut r = Rig::new("ask-box");
+        r.ready();
+        let dir = r.path.parent().unwrap().to_path_buf();
+        let fake = dir.join("claude");
+        let script = "#!/bin/sh\nfor a; do case $a in Conviertes*) echo \"$a\" > \"$(dirname \"$0\")/rules\";; esac; last=$a; done\n\
+            echo \"$last\" > \"$(dirname \"$0\")/asked\"\nprintf 'echo uno ## Primera\\necho dos ## Ojo: segunda\\n'\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        r.app.claude = Some(fake);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let has = |r: &Rig, name: &str| r.labels.iter().any(|l| l.0 == name);
+
+        r.key(Key::I, Modifiers::COMMAND);
+        r.frame(vec![]);
+        r.text("ver algo");
+        assert!(!r.screen().contains("ver algo"));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("opciones", |r| has(r, "echo uno") && has(r, "Ojo: segunda"));
+        assert!(read("asked").starts_with("Pedido: ver algo\n") && read("rules").contains("macOS"));
+        r.key(Key::ArrowDown, Modifiers::NONE);
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("escrito", |r| r.app.ask.is_none() && r.screen().contains("echo dos"));
+        assert!(!r.screen().lines().any(|l| l.trim() == "dos"));
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("ejecutado", |r| r.screen().lines().any(|l| l.trim() == "dos"));
+
+        // Dentro de un ssh pide comandos para ese sistema.
+        let session = r.app.state.active.unwrap();
+        r.app.state.session_mut(session).unwrap().ssh = Some("web".into());
+        r.app.systems.lock().unwrap().insert("web".into(), "Ubuntu 24.04 LTS".into());
+        r.text("ssh -F none -o ProxyCommand='sleep 60' web");
+        r.key(Key::Enter, Modifiers::NONE);
+        let tab = r.app.current_tab().unwrap();
+        r.wait("ssh", |r| r.app.consoles[&tab].terminal.is_remote());
+        r.key(Key::I, Modifiers::COMMAND);
+        r.frame(vec![]);
+        r.text("otra cosa");
+        r.key(Key::Enter, Modifiers::NONE);
+        r.wait("opciones", |r| has(r, "echo uno"));
+        assert!(read("rules").contains("servidor con Ubuntu 24.04 LTS") && !read("rules").contains("macOS"));
+        assert_eq!(read("asked"), "Pedido: otra cosa\n");
+        r.key(Key::Escape, Modifiers::NONE);
+        r.frame(vec![]);
+        assert!(r.app.ask.is_none());
+
+        // La lista de atajos se abre desde el menú y Esc la cierra.
+        r.app.notices.0.send((0, Notice::Hotkeys)).unwrap();
+        r.frame(vec![]);
+        r.frame(vec![]);
+        assert!(r.app.hotkeys && has(&r, "⌘I"));
+        r.key(Key::Escape, Modifiers::NONE);
+        r.frame(vec![]);
+        assert!(!r.app.hotkeys);
     }
 
     #[test]

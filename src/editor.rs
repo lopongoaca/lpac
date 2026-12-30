@@ -1,6 +1,7 @@
 //! Editor de texto sencillo, cada archivo en su propia ventana.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 use std::{fs, io};
 
 use eframe::egui::{
@@ -9,10 +10,11 @@ use eframe::egui::{
 };
 
 use crate::model::{folder_name, short_path};
+use crate::ssh::{Link, SaveError};
 use crate::syntax::{self, Lang, Painter};
 use crate::theme::{self, CHROME, SURFACE, TEXT_DIM, TEXT_MID};
 
-const MAX_BYTES: u64 = 2_000_000;
+pub const MAX_BYTES: u64 = 2_000_000;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ask {
@@ -20,9 +22,28 @@ enum Ask {
     Close,
     /// El archivo cambió en disco desde que se abrió.
     Conflict,
+    /// Primera vez que se guarda en un servidor.
+    Remote,
+}
+
+enum Reply {
+    Saved(String, Result<(), SaveError>),
+    Loaded(Result<String, String>),
+}
+
+/// Archivo de un servidor: se lee y guarda en otro hilo.
+struct Remote {
+    link: Link,
+    file: String,
+    work: Option<Receiver<Reply>>,
+    /// Ya se aceptó guardar allá.
+    allowed: bool,
+    /// Falta dejar copia de lo que hay en el servidor.
+    keep: bool,
 }
 
 pub struct Editor {
+    remote: Option<Remote>,
     path: PathBuf,
     text: String,
     /// Contenido conocido en disco.
@@ -48,7 +69,19 @@ impl Editor {
         if text.contains('\0') {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self {
+        Ok(Self::with(path, text))
+    }
+
+    /// Archivo ya leído de un servidor. `path` lo distingue de los demás.
+    pub fn remote(link: Link, file: &Path, path: &Path, text: String) -> Self {
+        let file = file.to_string_lossy().into_owned();
+        let remote = Remote { link, file, work: None, allowed: false, keep: true };
+        Self { remote: Some(remote), ..Self::with(path, text) }
+    }
+
+    fn with(path: &Path, text: String) -> Self {
+        Self {
+            remote: None,
             path: path.to_path_buf(),
             lang: syntax::detect(path, &text),
             painter: Painter::default(),
@@ -60,7 +93,7 @@ impl Editor {
             started: false,
             closed: false,
             quit: false,
-        })
+        }
     }
 
     pub fn dirty(&self) -> bool {
@@ -74,6 +107,26 @@ impl Editor {
     /// Guarda, salvo que otro programa haya cambiado el archivo y no se fuerce.
     fn save(&mut self, force: bool) {
         self.error = None;
+        if let Some(remote) = &mut self.remote {
+            if remote.work.is_some() {
+                return;
+            }
+            if !remote.allowed {
+                self.ask = Some(Ask::Remote);
+                return;
+            }
+            // Lo que escribió otro merece su propia copia.
+            let keep = remote.keep || force;
+            let (send, work) = channel();
+            remote.work = Some(work);
+            let (link, file) = (remote.link.clone(), remote.file.clone());
+            let (old, new) = ((!force).then(|| self.saved.clone()), self.text.clone());
+            std::thread::spawn(move || {
+                let result = link.save(&file, old.as_deref(), &new, keep);
+                let _ = send.send(Reply::Saved(new, result));
+            });
+            return;
+        }
         if !force {
             match fs::read(&self.path) {
                 Ok(disk) if disk != self.saved.as_bytes() => {
@@ -100,7 +153,43 @@ impl Editor {
         }
     }
 
+    /// Recoge la respuesta del servidor.
+    fn poll(&mut self) {
+        let Some(remote) = &mut self.remote else { return };
+        let Some(reply) = remote.work.as_ref().and_then(|w| w.try_recv().ok()) else { return };
+        remote.work = None;
+        match reply {
+            Reply::Saved(text, Ok(())) => {
+                remote.keep = false;
+                self.saved = text;
+                if self.closing && self.dirty() {
+                    // Se siguió escribiendo mientras guardaba.
+                    self.save(false);
+                } else {
+                    self.closed |= self.closing;
+                }
+            },
+            Reply::Saved(_, Err(SaveError::Conflict)) => self.ask = Some(Ask::Conflict),
+            Reply::Saved(_, Err(SaveError::Other(err))) | Reply::Loaded(Err(err)) => {
+                self.closing = false;
+                self.error = Some(err);
+            },
+            Reply::Loaded(Ok(text)) => {
+                remote.keep = true;
+                self.saved.clone_from(&text);
+                self.text = text;
+            },
+        }
+    }
+
     fn reload(&mut self) {
+        if let Some(remote) = &mut self.remote {
+            let (send, work) = channel();
+            remote.work = Some(work);
+            let (link, file) = (remote.link.clone(), remote.file.clone());
+            std::thread::spawn(move || send.send(Reply::Loaded(link.read(&file, MAX_BYTES))));
+            return;
+        }
         match fs::read_to_string(&self.path) {
             Ok(text) => {
                 self.saved.clone_from(&text);
@@ -121,6 +210,11 @@ impl Editor {
 
     pub fn draw(&mut self, ui: &mut Ui, font_size: f32) {
         let ctx = ui.ctx().clone();
+        self.poll();
+        let working = self.remote.as_ref().is_some_and(|r| r.work.is_some());
+        if working {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if !self.started {
             ctx.send_viewport_cmd(ViewportCommand::SetTheme(eframe::egui::SystemTheme::Dark));
         }
@@ -132,7 +226,7 @@ impl Editor {
         }
         // Al volver a la ventana se recoge lo que otro programa haya cambiado.
         let returned = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(true))));
-        if returned && !self.dirty() && fs::read(&self.path).is_ok_and(|d| d != self.saved.as_bytes()) {
+        if returned && self.remote.is_none() && !self.dirty() && fs::read(&self.path).is_ok_and(|d| d != self.saved.as_bytes()) {
             self.reload();
         }
         let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
@@ -155,6 +249,7 @@ impl Editor {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let state = match &self.error {
                         Some(error) => RichText::new(format!("Error: {error}")).color(theme::SESSION_COLORS[5].1),
+                        None if working => RichText::new("Hablando con el servidor…").color(TEXT_MID),
                         None if self.dirty() => RichText::new("Sin guardar · ⌘S").color(TEXT_MID),
                         None => RichText::new("Guardado").color(TEXT_DIM),
                     };
@@ -166,7 +261,12 @@ impl Editor {
                         self.lang = lang;
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let path = RichText::new(short_path(&self.path)).font(theme::ui(11.0)).color(TEXT_DIM);
+                        if let Some(remote) = &self.remote {
+                            let host = RichText::new(&remote.link.host).font(theme::ui_medium(11.0)).color(theme::WAITING);
+                            ui.label(host).on_hover_text("Este archivo está en un servidor");
+                        }
+                        let path = self.remote.as_ref().map_or_else(|| short_path(&self.path), |r| r.file.clone());
+                        let path = RichText::new(path).font(theme::ui(11.0)).color(TEXT_DIM);
                         ui.add(eframe::egui::Label::new(path).truncate());
                     });
                 });
@@ -223,12 +323,20 @@ impl Editor {
 
     fn dialog(&mut self, ui: &Ui) {
         let Some(ask) = self.ask else { return };
-        let (title, detail, options) = match ask {
-            Ask::Close => ("¿Guardar los cambios?", "Si no los guardas se pierden.", ["Guardar", "No guardar"]),
+        let (host, file) = self.remote.as_ref().map_or(("", ""), |r| (&r.link.host, &r.file));
+        let first = format!("Cambia {file} en “{host}”. Lo que había queda copiado allá, en ~/.lpac-copias.");
+        let options: &[&str] = match ask {
+            Ask::Close => &["Guardar", "No guardar"],
+            Ask::Conflict if host.is_empty() => &["Usar mi versión", "Cargar la del disco"],
+            Ask::Conflict => &["Usar mi versión", "Cargar la del servidor"],
+            Ask::Remote => &["Guardar en el servidor"],
+        };
+        let (title, detail) = match ask {
+            Ask::Remote => ("¿Guardar en el servidor?", first.as_str()),
+            Ask::Close => ("¿Guardar los cambios?", "Si no los guardas se pierden."),
             Ask::Conflict => (
-                "El archivo cambió en disco",
-                "Otro programa lo modificó mientras lo editabas.",
-                ["Usar mi versión", "Cargar la del disco"],
+                if host.is_empty() { "El archivo cambió en disco" } else { "El archivo cambió en el servidor" },
+                "Otro programa o persona lo modificó mientras lo editabas.",
             ),
         };
         let mut answer = None;
@@ -257,6 +365,12 @@ impl Editor {
         let Some(answer) = answer else { return };
         self.ask = None;
         match (ask, answer) {
+            (Ask::Remote, 0) => {
+                if let Some(remote) = &mut self.remote {
+                    remote.allowed = true;
+                }
+                self.save(false);
+            },
             (Ask::Close, 0) => {
                 self.closing = true;
                 self.save(false);
@@ -302,6 +416,49 @@ mod tests {
         assert!(e.closed);
         assert_eq!(fs::read_to_string(&path).unwrap(), "uno\ndós\nx");
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saves_on_a_server_after_asking() {
+        let home = std::env::temp_dir().join(format!("elepe-edit-remote-{}", std::process::id()));
+        let link = crate::ssh::fake(&home);
+        let file = home.join("a.conf");
+        fs::write(&file, "uno").unwrap();
+        let mut e = Editor::remote(link, &file, Path::new("web:/a.conf"), "uno".into());
+        let finish = |e: &mut Editor| {
+            let start = std::time::Instant::now();
+            while e.remote.as_ref().unwrap().work.is_some() {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                e.poll();
+            }
+        };
+        let copies = || fs::read_dir(home.join(".lpac-copias")).map_or(0, |d| d.count());
+        e.text = "dos".into();
+        e.save(false);
+        assert_eq!((e.ask.take(), fs::read_to_string(&file).unwrap().as_str()), (Some(Ask::Remote), "uno"));
+        e.remote.as_mut().unwrap().allowed = true;
+        // Lo escrito mientras guarda sigue pendiente.
+        e.save(false);
+        e.text = "dos y más".into();
+        finish(&mut e);
+        assert!(e.dirty() && e.error.is_none());
+        assert_eq!((fs::read_to_string(&file).unwrap().as_str(), copies()), ("dos", 1));
+        e.save(false);
+        finish(&mut e);
+        assert_eq!((e.dirty(), copies()), (false, 1));
+
+        fs::write(&file, "de otro").unwrap();
+        e.text = "tres".into();
+        e.closing = true;
+        e.save(false);
+        finish(&mut e);
+        assert_eq!((e.ask.take(), e.closed), (Some(Ask::Conflict), false));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "de otro");
+        e.save(true);
+        finish(&mut e);
+        assert_eq!((e.closed, copies(), fs::read_to_string(&file).unwrap().as_str()), (true, 2, "tres"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

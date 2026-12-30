@@ -49,6 +49,9 @@ pub struct Session {
     /// Sus pestañas son notas en vez de consolas.
     #[serde(default)]
     pub notes: bool,
+    /// Servidor de `~/.ssh/config` al que se conectan sus consolas.
+    #[serde(default)]
+    pub ssh: Option<String>,
 }
 
 impl Session {
@@ -202,7 +205,7 @@ impl State {
         let id = self.new_id();
         let tab = Tab { id: self.new_id(), name: None, cwd: cwd.clone(), run: None, note: None };
         let color = self.sessions.len();
-        self.sessions.push(Session { id, name: None, color, group, cwd, tabs: vec![tab], active: 0, notes: false });
+        self.sessions.push(Session { id, name: None, color, group, cwd, tabs: vec![tab], active: 0, notes: false, ssh: None });
         if group.is_none() {
             self.order.push(id);
         }
