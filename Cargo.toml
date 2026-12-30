@@ -2,7 +2,10 @@
 name = "lpac"
 version = "0.1.0"
 edition = "2024"
-description = "Consola ligera con sesiones, notas y agentes de IA"
+description = "Lightweight macOS terminal with sessions, notes and AI agent awareness"
+license = "MIT"
+repository = "https://github.com/lopongoaca/lpac"
+publish = false
 
 [dependencies]
 alacritty_terminal = "0.26.0"

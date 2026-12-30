@@ -1,94 +1,147 @@
 # lpac
 
-Terminal ligera para macOS, en Rust: sesiones en la barra lateral, que se agrupan y renombran, y varias consolas en pestañas por sesión.
+A lightweight terminal for macOS, written in Rust. It keeps your consoles in named sessions in a sidebar, next to your notes, dev servers and SSH hosts, and tells you when an AI agent needs you.
+
+> [!WARNING]
+> **Work in progress.** lpac is a personal tool that I use every day and share as is. Expect bugs, missing features and changes without notice. There are no automatic updates and no support guarantees.
+
+## Before you install
+
+- **macOS on Apple Silicon only.** It is developed and used on a single Mac with a recent macOS. The app declares macOS 12 as its minimum, but older versions are untested. There is no Intel download, and no Linux or Windows version.
+- **The interface is in Spanish only.** So are the code comments and the commit history.
+- **zsh is expected.** Other shells open, but some features only work in zsh (see the table below).
+
+## Install
+
+Download the zip from [Releases](https://github.com/lopongoaca/lpac/releases), unzip it and move `lpac.app` to Applications. Downloads there are signed and notarized by Apple.
+
+To update, quit lpac and replace the app. Your sessions and notes are stored outside it.
+
+## What each feature needs
+
+lpac works on its own as a terminal with sessions, notes and a file explorer. The rest builds on tools that you install and configure yourself.
+
+| Feature | What you need | Limits |
+| --- | --- | --- |
+| Sessions, tabs, notes, file explorer | Nothing | |
+| Restoring running programs on reopen | zsh | Only known-safe programs restart by themselves |
+| Command suggestions with `# question` | zsh, and [Claude Code](https://code.claude.com/docs) installed and signed in | Local consoles only. Needs internet and counts toward your Claude usage |
+| Command suggestions with ⌘I | Claude Code installed and signed in | Also works inside SSH consoles. Same internet and usage notes |
+| Agent status and notifications | Claude Code, Codex or opencode running in lpac | opencode status is a guess based on its output, and can't tell when it is waiting for you |
+| lazygit notification | [lazygit](https://github.com/jesseduffield/lazygit), with your own custom command that writes the commit message and opens a terminal editor | Only tells you that the message is ready to review |
+| macOS notifications | The packaged app, and your permission when macOS asks | They don't work with `cargo run` |
+| Running dev servers | Nothing | Hides system services, other apps and ports from 49152 up, so Docker containers and databases that run as apps don't show |
+| Starting a project with ▶ | A `package.json` with a `dev`, `develop`, `start:dev`, `start` or `serve` script, in a folder open in a session. Also its package manager: pnpm, npm, yarn or bun | No Python, PHP or other project types yet |
+| SSH hosts in the sidebar | Hosts already defined in `~/.ssh/config` | lpac reads that file but never edits it. There is no form for adding hosts |
+| Browsing and editing files on a server | A saved host that you can log in to **with a key**, without typing a password | Text files up to 2 MB for editing. You can't create, rename or delete files from the explorer |
+| Following `cd` on a server | A server prompt that puts the folder in the terminal title, as Debian and Ubuntu usually do | Otherwise, navigate by hand |
+
+The terminal uses JetBrains Mono if it is installed, and Menlo if not.
+
+## Features
+
+### Sessions
+- Each session holds several consoles in tabs. Group, rename, color, pin and drag them in any order.
+- ⌃Q jumps back to the previous session, and ⌃1…9 goes straight to one.
+- When you reopen the app, your sessions and folders come back. Claude Code (in the same conversation), lazygit, vim, `pnpm dev` and similar programs restart. Any other command is typed at the prompt but **not run**, so a deploy never repeats itself.
+- Commands that start with a space are not recorded.
+
+### AI agents
+- A spinning arc means an agent is working. An orange dot means it is waiting for you.
+- If an agent finishes or needs you in a tab you aren't looking at, you get a notification. Clicking it opens that tab.
+
+### Command suggestions
+- Describe what you want, and Claude Code offers a few commands. The one you pick is typed into the console and **never run for you**.
+- Suggestions come from an AI model and can be wrong. Read them before pressing Enter, above all on a server.
+
+### Servers
+- The bottom of the sidebar lists the dev servers running on your Mac, with their port and project. Click one to go to its console, open it in the browser, or stop it.
+- Hosts from `~/.ssh/config` are in the same list. Clicking one opens a session where every new tab connects to that server.
+- In an SSH session, ⇧⌘B browses the server's files. You can open, edit, save and download them.
+- Before saving to a server, lpac checks whether the file changed since you opened it. The first save from each editor window also keeps a copy of the previous version in `~/.lpac-copias` on that server. Those copies are never cleaned up automatically. **You are editing live files, so be careful with production.**
+
+### Notes
+- Notes are split into blocks, with shortcuts borrowed from [Heynote](https://heynote.com). Each block can have its own language for syntax colors.
+- They save by themselves as plain text files. Closing a note moves its file to a folder of closed notes instead of deleting it.
+- ⇧⌘P searches inside notes, and ⌘S exports one as `.txt`.
+
+### Files
+- ⇧⌘B shows the folder of the current console. Double-click a file to edit it in its own window, with syntax colors for 29 languages.
+
+## Privacy
+
+- lpac has no telemetry and no account.
+- Command suggestions run your own Claude Code, which sends your question to Anthropic. In local consoles it also sends which well-known files are in the folder (such as `package.json`), but not their contents. On servers it sends the name of the operating system.
+- Notes, sessions and the last command of each console are stored unencrypted in `~/Library/Application Support/elepe-console`. The folder keeps the app's former name.
+
+## Shortcuts
+
+The full list is in the app menu, under *lpac → Atajos de teclado*.
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘N / ⌘O | New session / open a folder as a session |
+| ⇧⌘N | New notes session |
+| ⌘T / ⌘W | New console or note / close it |
+| ⇧⌘W | Close session |
+| ⌘1…9, ⌃Tab, ⌥⌘← → | Switch tabs |
+| ⌃Q | Previous session; hold ⌃ to choose among recent ones |
+| ⌃1…9 | Go to a session (hold ⌃ to see the numbers) |
+| ⌥⌘↑ ↓ | Previous / next session |
+| ⌘R / ⇧⌘R | Rename tab / session |
+| ⇧⌘P | Search sessions, tabs, servers and note text |
+| ⌘I | Suggest commands for the current console |
+| ⌘B / ⇧⌘B | Show or hide sessions / files |
+| ⌘S | Export the note as `.txt`, or save the open file |
+| ⌘+ ⌘- ⌘0 | Font size |
+| ⌘K | Clear |
+| ⇧Enter | New line without sending (Claude Code) |
+
+In notes:
+
+| Shortcut | Action |
+| --- | --- |
+| ⌘Enter / ⌥Enter | New block after / before |
+| ⇧⌘Enter / ⌥⇧Enter | New block at the end / at the start |
+| ⌥⌘Enter | Split the block at the cursor |
+| ⌘↑ ⌘↓ | Previous / next block |
+| ⌘L | Choose the block's language |
+| ⌘A | Select the block |
+| Backspace | Removes an empty block |
+
+## Build from source
+
+You need a recent stable [Rust](https://rustup.rs) and Xcode or its Command Line Tools.
 
 ```sh
-./scripts/bundle.sh          # arma dist/lpac.app
-cargo run --release          # o directo, sin empaquetar
-cargo test                   # incluye la app completa sin ventana, con shells reales
+./scripts/bundle.sh    # builds dist/lpac.app
+cargo run --release    # runs without packaging
+cargo test             # runs the whole app without a window, using real shells
 ```
 
-`bundle.sh` firma con el certificado *Developer ID Application* del llavero, para que macOS conserve los permisos entre versiones. `ELEPE_SIGN` permite elegir otro.
+`bundle.sh` signs with the *Developer ID Application* certificate in your keychain, or with the identity in `ELEPE_SIGN`. Without a certificate it signs ad hoc, and macOS may ask for permissions again after each build.
 
-La app se llamaba *elepe console*: el identificador (`com.lopongoaca.elepe-console`) y la carpeta de datos conservan ese nombre para no perder permisos, sesiones ni notas.
+`scripts/release.sh` builds the notarized download. It needs a paid Apple Developer account.
 
-## Uso
+<details>
+<summary>How the code is organized</summary>
 
-- **Renombrar**: doble clic en una sesión, grupo o pestaña. Vacío vuelve al nombre automático.
-- **Agrupar**: clic derecho → *Mover a grupo*, o arrastrar sobre el grupo.
-- **Ordenar**: arrastrar sesiones y grupos, que se pueden mezclar en cualquier orden. La línea turquesa marca dónde cae; el borde de un grupo es "junto a" y su centro, "dentro".
-- **Fijar**: clic derecho → *Fijar arriba*, en sesiones, grupos y notas. Arrastrar junto a algo fijado también fija, y sacarlo de ahí lo suelta.
-- **Agentes de IA**: un arco que gira indica que un agente trabaja; un punto naranja, que espera tu respuesta. Con Claude Code y Codex se lee de lo que ellos informan; con opencode se deduce de su actividad.
-- **Servidores**: abajo a la izquierda salen los que están corriendo, con su puerto y proyecto. Clic lleva a su consola, la flecha lo abre en el navegador y el cuadro lo detiene. Un aro en vez del color indica que se levantó fuera de la app; ahí el clic abre el navegador y detenerlo pide confirmación.
-- **Proyectos apagados**: bajo los servidores salen los proyectos abiertos que tienen un script de desarrollo en su `package.json`. ▶ lo levanta en una pestaña «servidor» de su sesión.
-- **lazygit**: si lanzas un comando que redacta el mensaje del commit y te vas a otra pestaña, avisa cuando el editor está listo para revisarlo. Nada más de lazygit avisa.
-- **Notificaciones**: si un agente termina o te necesita en una pestaña que no estás viendo, avisa macOS; un clic abre esa pestaña. Solo funcionan desde la app empaquetada.
-- **Comandos que no recuerdas**: escribe `# lo que quieres hacer` y Enter; Claude Code sugiere opciones y la que elijas queda escrita, sin ejecutarse. Se envían el pedido y si hay archivos como `package.json` en la carpeta.
-- **SSH**: los servidores de `~/.ssh/config` salen en esa misma lista y en ⇧⌘P. Un clic entra en una sesión propia, donde cada consola nueva también se conecta; al reabrir la app se vuelve a conectar.
-- **Archivos de un servidor**: en una sesión ssh, ⇧⌘B muestra los del servidor (hace falta entrar con llave). Sigue los `cd` si el servidor pone la carpeta en el título, como Debian y Ubuntu. Al guardar comprueba que nadie más lo haya cambiado y deja una copia de lo anterior en `~/.lpac-copias`, en el servidor.
-- **Notas**: ⇧⌘N abre una sesión de notas. Cada pestaña es una nota dividida en bloques, y se guarda sola en `~/Library/Application Support/elepe-console/notas`. Al cerrar una nota con texto, su archivo pasa a `notas/cerradas` con su título; se abre desde el menú *lpac → Abrir notas cerradas*. Cada bloque puede tener un lenguaje, que colorea su texto.
-- **Archivos**: ⇧⌘B muestra la carpeta de la consola activa. Doble clic abre el archivo en su propia ventana; ⌘S guarda y avisa si otro programa lo cambió mientras tanto.
-- **Abrir o cerrar todo**: los botones de puntas, sobre las sesiones y sobre los archivos. En los archivos no abre lo oculto ni lo generado (`node_modules`, `dist`…).
-- **Enlaces**: ⌘ + clic. **Archivos**: arrastrarlos pega su ruta.
-- **Punto turquesa**: una consola que no estás viendo tocó la campana.
-- Con programas que capturan el ratón, Shift + arrastrar selecciona texto.
+- `terminal.rs`: PTY and emulation with `alacritty_terminal`, one thread per console.
+- `view.rs`, `glyphs.rs`, `keys.rs`: grid drawing, keyboard, mouse and selection.
+- `app.rs`: sidebar, tabs, shortcuts and dialogs (egui + OpenGL).
+- `files.rs`, `editor.rs`, `palette.rs`: file explorer, editor windows and search.
+- `agent.rs`, `lazygit.rs`: status of AI agents and lazygit.
+- `ask.rs`: command suggestions with ⌘I. `hooks.zsh` handles `#` and records what is running, without touching your zsh configuration.
+- `hotkeys.rs`: the shortcut list in the menu. Keep it in sync with the tables above.
+- `ssh.rs`: hosts from `~/.ssh/config` and access to their files.
+- `servers.rs`: running servers, found with `lsof` on a separate thread.
+- `restore.rs`: what restarts on reopen. The list of safe programs is in `is_safe`.
+- `notes.rs`, `syntax.rs`: block notes and syntax colors.
+- `model.rs`: sessions and groups, saved in `state.json`.
+- `menu.rs`, `notify.rs`: macOS menu and notifications.
 
-| Atajo | Acción |
-| --- | --- |
-| ⌘N / ⌘O | Nueva sesión / abrir carpeta como sesión |
-| ⇧⌘N | Nueva sesión de notas |
-| ⌘S | Exportar la nota como `.txt` |
-| ⌘T / ⌘W | Nueva consola o nota / cerrarla |
-| ⇧⌘W | Cerrar sesión |
-| ⌘1…9, ⌃Tab, ⌥⌘← → | Cambiar de consola |
-| ⌃Q | Volver a la sesión anterior; con ⌃ sostenido, elegir entre las recientes |
-| ⌃1…9 | Ir a una sesión de la barra (⌃ sostenido muestra los números) |
-| ⌥⌘↑ ↓ | Cambiar de sesión |
-| ⌘R / ⇧⌘R | Renombrar consola / sesión |
-| ⇧⌘P | Buscar sesiones, consolas y texto dentro de las notas |
-| ⌘I | Sugerir comandos para la consola a la vista, también en un servidor |
-| ⌘B / ⇧⌘B | Mostrar u ocultar sesiones / archivos |
-| ⌘+ ⌘- ⌘0 | Tamaño de letra |
-| ⌘K | Limpiar |
-| ⇧Enter | Salto de línea sin enviar (Claude Code) |
+</details>
 
-En las notas, los atajos de bloques son los de Heynote:
+## License
 
-| Atajo | Acción |
-| --- | --- |
-| ⌘Enter / ⌥Enter | Bloque nuevo después / antes |
-| ⇧⌘Enter / ⌥⇧Enter | Bloque nuevo al final / al principio |
-| ⌥⌘Enter | Dividir el bloque en el cursor |
-| ⌘↑ ⌘↓ | Bloque anterior / siguiente |
-| ⌘L | Elegir el lenguaje del bloque |
-| ⌘A | Seleccionar el bloque |
-| Retroceso | En un bloque vacío, lo quita |
-
-## Cómo funciona
-
-- `terminal.rs`: PTY y emulación con `alacritty_terminal`, un hilo por consola.
-- `view.rs`, `glyphs.rs`: dibujo de la rejilla, teclado, ratón y selección.
-- `app.rs`: barra lateral, pestañas, atajos y diálogos (egui + OpenGL).
-- `files.rs`, `editor.rs`, `palette.rs`: explorador, ventanas de edición y buscador.
-- `agent.rs`, `lazygit.rs`: estado de los agentes de IA y de lazygit.
-- `ask.rs`: cuadro que sugiere comandos (⌘I).
-- `hotkeys.rs`: lista de atajos del menú; hay que actualizarla con esta tabla.
-- `ssh.rs`: servidores guardados en `~/.ssh/config` y acceso a sus archivos.
-- `servers.rs`: servidores en marcha, consultados con `lsof` en un hilo aparte.
-- `menu.rs`: menú de la app y «Acerca de».
-- `notify.rs`: notificaciones de macOS.
-- `notes.rs`: notas por bloques.
-- `syntax.rs`: colores de sintaxis, para el editor y las notas.
-- `model.rs`: sesiones y grupos, guardados en `~/Library/Application Support/elepe-console/state.json`.
-
-Solo se dibuja cuando hay salida o entrada.
-
-## Restauración
-
-Al reabrir vuelven sesiones, grupos, nombres, carpetas y lo que estaba corriendo en cada consola (requiere zsh):
-
-- **Se relanzan solos** los programas interactivos y servidores de desarrollo: Claude Code (en la misma conversación), lazygit, vim, htop, `pnpm dev`, `npm start`… La lista está en `is_safe`, en `restore.rs`.
-- **Cualquier otro comando queda escrito** en el prompt para que decidas con Enter: así un deploy o un `git push` nunca se repite solo.
-- Los comandos que empiezan con un espacio no se anotan.
-
-Para saber qué corre, `hooks.zsh` añade dos funciones a zsh sin tocar tu configuración.
+[MIT](LICENSE)
