@@ -107,6 +107,10 @@ enum Action {
     NewSession(Option<Id>),
     NewNotes(Option<Id>),
     OpenFolder,
+    /// Guarda en un .txt una nota, o todas las de una sesión.
+    Export(Item),
+    /// Muestra en Finder la carpeta de notas cerradas.
+    ClosedNotes,
     NewSessionAt(PathBuf),
     AskCloseSession(Id),
     NewTab,
@@ -211,9 +215,9 @@ impl App {
         });
         #[cfg(target_os = "macos")]
         let menu = {
-            let (quit, repaint) = (notices.0.clone(), ctx.clone());
-            crate::menu::install(move || {
-                let _ = quit.send((0, Notice::Quit));
+            let (choices, repaint) = (notices.0.clone(), ctx.clone());
+            crate::menu::install(move |choice| {
+                let _ = choices.send((0, choice));
                 repaint.request_repaint();
             })
         };
@@ -265,6 +269,46 @@ impl App {
         };
         app.load_notes();
         app
+    }
+
+    /// Nombre de archivo y texto para exportar; nada si no hay qué guardar.
+    fn exported(&self, item: Item) -> Option<(String, String)> {
+        match item {
+            Item::Tab(id) => {
+                let note = self.notes.get(&id).filter(|n| !n.unreadable && !n.is_blank())?;
+                Some((notes::file_name(&self.tab_label(id)), note.plain()))
+            },
+            Item::Session(id) => {
+                let session = self.state.session(id).filter(|s| s.notes)?;
+                let one = |t: &crate::model::Tab| {
+                    let (_, text) = self.exported(Item::Tab(t.id))?;
+                    let title = self.tab_label(t.id);
+                    Some(format!("{title}\n{}\n\n{text}", "=".repeat(title.chars().count())))
+                };
+                let texts: Vec<String> = session.tabs.iter().filter_map(one).collect();
+                (!texts.is_empty()).then(|| (notes::file_name(&session.title()), texts.join("\n\n")))
+            },
+            Item::Group(_) => None,
+        }
+    }
+
+    fn export(&self, item: Item) {
+        let Some((name, text)) = self.exported(item) else { return };
+        let dialog = rfd::FileDialog::new().set_title("Exportar notas").set_file_name(name).add_filter("Texto", &["txt"]);
+        let Some(path) = dialog.save_file() else { return };
+        // Escribir encima del archivo de una nota abierta la dañaría.
+        let result = if self.notes.values().any(|n| n.is_at(&path)) {
+            Err("Ese archivo es una nota de lpac. Elige otro nombre o carpeta.".to_owned())
+        } else {
+            std::fs::write(&path, text).map_err(|err| err.to_string())
+        };
+        if let Err(err) = result {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("No se pudo exportar")
+                .set_description(err)
+                .show();
+        }
     }
 
     /// Abre las notas que falten, y crea el archivo de las nuevas.
@@ -333,6 +377,7 @@ impl App {
                 Notice::Copy(text) => ctx.copy_text(text),
                 Notice::Open => self.open_tab(id, ctx),
                 Notice::Quit => self.ask_close(Close::App, ctx),
+                Notice::ClosedNotes => self.apply(Action::ClosedNotes, ctx),
                 Notice::Exit => {
                     if self.consoles.contains_key(&id) {
                         self.close_tab(id);
@@ -506,6 +551,13 @@ impl App {
                     self.state.add_session(dir, None);
                 }
             },
+            Action::Export(item) => self.export(item),
+            Action::ClosedNotes => {
+                let dir = notes::closed_dir(&self.path.with_file_name("notas"));
+                // Sin ninguna cerrada todavía no existe.
+                let _ = std::fs::create_dir_all(&dir);
+                crate::files::run_open(&[dir.as_ref()]);
+            },
             Action::NewSessionAt(dir) => {
                 self.state.add_session(dir, None);
             },
@@ -662,6 +714,7 @@ impl App {
                 (Key::ArrowLeft, _, true) | (Key::Tab, true, _) => self.step_tab(-1, actions),
                 (Key::ArrowRight, _, true) | (Key::Tab, false, _) => self.step_tab(1, actions),
                 _ if repeat => {},
+                (Key::S, ..) => actions.extend(self.current_tab().map(|t| Action::Export(Item::Tab(t)))),
                 (Key::T, false, _) => actions.push(Action::NewTab),
                 (Key::N, false, _) => actions.push(Action::NewSession(None)),
                 (Key::N, true, _) => actions.push(Action::NewNotes(None)),
@@ -1363,6 +1416,15 @@ impl App {
                     }
                 }
             });
+            if session.notes {
+                let full = self.exported(Item::Session(id)).is_some();
+                if ui.add_enabled(full, egui::Button::new("Exportar todas en un .txt…")).clicked() {
+                    actions.push(Action::Export(Item::Session(id)));
+                }
+                if ui.button("Abrir notas cerradas").clicked() {
+                    actions.push(Action::ClosedNotes);
+                }
+            }
             ui.separator();
             if ui.button("Cerrar sesión").clicked() {
                 actions.push(Action::AskCloseSession(id));
@@ -1577,6 +1639,12 @@ impl App {
             response.context_menu(|ui| {
                 if ui.button("Renombrar").clicked() {
                     actions.push(Action::Rename(Item::Tab(tab.id)));
+                }
+                if session.notes {
+                    let full = self.notes.get(&tab.id).is_some_and(|n| !n.unreadable && !n.is_blank());
+                    if ui.add_enabled(full, egui::Button::new("Exportar como .txt…")).clicked() {
+                        actions.push(Action::Export(Item::Tab(tab.id)));
+                    }
                 }
                 if ui.button("Cerrar").clicked() {
                     actions.push(Action::AskCloseTab(tab.id));
@@ -1937,7 +2005,7 @@ fn is_shortcut(key: Key, shift: bool, alt: bool) -> bool {
         W | R | B => true,
         P => shift,
         N => true,
-        T | O | K | Q | M | H => !shift,
+        T | O | K | Q | M | H | S => !shift,
         Plus | Equals | Minus | Num0 => true,
         _ => digit(key).is_some(),
     }
@@ -2112,6 +2180,8 @@ mod tests {
         start: Instant,
         path: PathBuf,
         copied: Vec<String>,
+        /// Textos del último cuadro y dónde están.
+        labels: Vec<(String, Pos2)>,
     }
 
     impl Rig {
@@ -2119,7 +2189,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!("elepe-{name}-{}/state.json", std::process::id()));
             let ctx = egui::Context::default();
             let app = App::new(&ctx, State::default(), path.clone());
-            let mut rig = Self { ctx, app, start: Instant::now(), path, copied: vec![] };
+            let mut rig = Self { ctx, app, start: Instant::now(), path, copied: vec![], labels: vec![] };
             rig.frame(vec![]);
             rig.frame(vec![]);
             rig
@@ -2135,6 +2205,14 @@ mod tests {
                 ..Default::default()
             };
             let output = self.ctx.run_ui(input, |ui| self.app.draw(ui));
+            self.labels = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect().center())),
+                    _ => None,
+                })
+                .collect();
             for command in output.platform_output.commands {
                 if let egui::OutputCommand::CopyText(text) = command {
                     self.copied.push(text);
@@ -2154,6 +2232,9 @@ mod tests {
             self.frame(vec![]);
         }
 
+        fn find(&self, label: &str) -> Pos2 {
+            self.labels.iter().find(|l| l.0 == label).expect(label).1
+        }
         fn text(&mut self, text: &str) {
             self.frame(vec![Event::Text(text.into())]);
         }
@@ -2429,7 +2510,11 @@ mod tests {
         r.key(Key::Enter, Modifiers::NONE);
         assert_eq!((r.app.notes.len(), r.tabs()), (0, 0));
         assert!(!file.exists());
-        let closed = std::fs::read_to_string(file.parent().unwrap().join("cerradas/nota-1.txt")).unwrap();
+        let closed = std::fs::read_dir(notes::closed_dir(file.parent().unwrap())).unwrap();
+        let closed: Vec<_> = closed.map(|f| f.unwrap().path()).collect();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].file_name().unwrap().to_str(), Some("Pendientes.txt"));
+        let closed = std::fs::read_to_string(&closed[0]).unwrap();
         assert!(closed.contains("uno!") && closed.ends_with("fin\n"));
     }
 
@@ -2706,6 +2791,54 @@ mod tests {
         assert_eq!(closed(&r), [true, true]);
         r.click(button);
         assert_eq!(closed(&r), [false, false]);
+    }
+
+    #[test]
+    fn note_blocks_take_a_language() {
+        let mut r = Rig::new("language");
+        r.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.frame(vec![]);
+        r.text("select 1");
+        let tab = r.app.current_tab().unwrap();
+        let shown = |r: &mut Rig| {
+            r.frame(vec![]);
+            egui::Popup::is_any_open(&r.ctx)
+        };
+        assert!(!shown(&mut r));
+        r.key(Key::L, Modifiers::COMMAND);
+        assert!(shown(&mut r));
+        r.key(Key::Escape, Modifiers::NONE);
+        assert!(!shown(&mut r));
+        // Tras elegir se sigue escribiendo en el mismo sitio.
+        r.key(Key::L, Modifiers::COMMAND);
+        r.frame(vec![]);
+        let at = r.find("SQL");
+        r.click(at);
+        assert!(!shown(&mut r));
+        r.text("2");
+        r.app.notes.get_mut(&tab).unwrap().flush();
+        let name = r.app.state.current().unwrap().tabs[0].note.clone().unwrap();
+        let file = std::fs::read_to_string(r.path.with_file_name("notas").join(name)).unwrap();
+        assert_eq!(file, "∞∞∞sql\nselect 12\n");
+    }
+
+    #[test]
+    fn notes_export_as_text() {
+        let mut r = Rig::new("export");
+        r.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.frame(vec![]);
+        let (session, first) = (r.app.state.active.unwrap(), r.app.current_tab().unwrap());
+        assert!(r.app.exported(Item::Tab(first)).is_none() && r.app.exported(Item::Session(session)).is_none());
+        r.text("Compras");
+        r.key(Key::Enter, Modifiers::COMMAND);
+        r.text("pan");
+        r.key(Key::T, Modifiers::COMMAND);
+        r.text("Ideas");
+        let one = "Compras\n\n----------\n\npan\n";
+        assert_eq!(r.app.exported(Item::Tab(first)), Some(("Compras.txt".into(), one.into())));
+        r.app.state.session_mut(session).unwrap().name = Some("Casa".into());
+        let all = format!("Compras\n=======\n\n{one}\n\nIdeas\n=====\n\nIdeas\n");
+        assert_eq!(r.app.exported(Item::Session(session)), Some(("Casa.txt".into(), all)));
     }
 
     #[test]

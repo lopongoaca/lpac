@@ -13,6 +13,7 @@ mod notify;
 mod palette;
 mod restore;
 mod servers;
+mod syntax;
 mod terminal;
 mod theme;
 mod view;

@@ -41,6 +41,8 @@ pub enum Notice {
     Open,
     /// «Salir» en el menú de la app; no depende de la consola.
     Quit,
+    /// «Notas cerradas» en el mismo menú.
+    ClosedNotes,
     Exit,
 }
 

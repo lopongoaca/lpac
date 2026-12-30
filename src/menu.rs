@@ -6,12 +6,14 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::NSString;
 
-type OnQuit = Box<dyn Fn()>;
+use crate::terminal::Notice;
+
+type OnChoice = Box<dyn Fn(Notice)>;
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = OnQuit]
+    #[ivars = OnChoice]
     struct Target;
 
     unsafe impl NSObjectProtocol for Target {}
@@ -26,7 +28,12 @@ define_class!(
             for window in app.windows().iter().filter(|w| w.isMiniaturized()) {
                 window.deminiaturize(None);
             }
-            (self.ivars())();
+            (self.ivars())(Notice::Quit);
+        }
+
+        #[unsafe(method(closedNotes:))]
+        fn closed_notes(&self, _sender: Option<&AnyObject>) {
+            (self.ivars())(Notice::ClosedNotes);
         }
     }
 );
@@ -37,9 +44,9 @@ pub struct Menu {
 }
 
 /// `None` fuera del hilo principal, como en las pruebas.
-pub fn install(on_quit: impl Fn() + 'static) -> Option<Menu> {
+pub fn install(on_choice: impl Fn(Notice) + 'static) -> Option<Menu> {
     let mtm = MainThreadMarker::new()?;
-    let target = Target::alloc(mtm).set_ivars(Box::new(on_quit) as OnQuit);
+    let target = Target::alloc(mtm).set_ivars(Box::new(on_choice) as OnChoice);
     let target: Retained<Target> = unsafe { msg_send![super(target), init] };
 
     let menu = NSMenu::new(mtm);
@@ -49,6 +56,9 @@ pub fn install(on_quit: impl Fn() + 'static) -> Option<Menu> {
     let separate = || menu.addItem(&NSMenuItem::separatorItem(mtm));
     // El panel toma icono, nombre, versión y créditos del paquete.
     add("Acerca de lpac", sel!(orderFrontStandardAboutPanel:), "");
+    separate();
+    let closed = add("Abrir notas cerradas", sel!(closedNotes:), "");
+    unsafe { closed.setTarget(Some(&target)) };
     separate();
     add("Ocultar lpac", sel!(hide:), "h");
     add("Ocultar otras", sel!(hideOtherApplications:), "h")

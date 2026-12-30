@@ -7,20 +7,34 @@ use std::{fs, io};
 
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::text_edit::TextEditState;
-use eframe::egui::{Align, Context, Event, Frame, Id, Key, Margin, Modifiers, Rect, ScrollArea, Sense, Shape, TextEdit, Ui, vec2};
+use eframe::egui::{
+    Align, Align2, Context, CursorIcon, Event, Frame, Id, Key, Margin, Modifiers, Popup, Rect, ScrollArea, Sense, Shape,
+    TextBuffer, TextEdit, Ui, vec2,
+};
 
 use crate::palette::fold;
-use crate::theme::{self, ACCENT, SURFACE};
+use crate::syntax::{self, Lang, Painter};
+use crate::theme::{self, ACCENT, SURFACE, TEXT_DIM, TEXT_MID};
 
-/// Línea que abre cada bloque en el archivo.
-const MARK: &str = "∞∞∞text";
+/// Comienzo de la línea que abre cada bloque; sigue su lenguaje.
+const MARK: &str = "∞∞∞";
 /// Segundos sin escribir antes de guardar, y antes de reintentar si falla.
 const PAUSE: f64 = 0.4;
 const RETRY: f64 = 3.0;
+/// Ancho libre a la derecha, para el nombre del lenguaje.
+const LABEL: f32 = 88.0;
 
 struct Block {
     id: u64,
     text: String,
+    lang: Lang,
+    painter: Painter,
+}
+
+impl Block {
+    fn new(id: u64, text: String, lang: Lang) -> Self {
+        Self { id, text, lang, painter: Painter::default() }
+    }
 }
 
 /// Sitio de una nota donde aparece lo buscado. Las posiciones son en caracteres.
@@ -56,25 +70,41 @@ pub struct Note {
     pub unreadable: bool,
 }
 
-fn parse(text: &str) -> Vec<String> {
-    let mut blocks: Vec<Vec<&str>> = vec![];
+fn parse(text: &str) -> Vec<(Lang, String)> {
+    let mut blocks: Vec<(Lang, Vec<&str>)> = vec![];
     for line in text.strip_suffix('\n').unwrap_or(text).split('\n') {
-        if line == MARK {
-            blocks.push(vec![]);
+        if let Some(lang) = line.strip_prefix(MARK).and_then(syntax::by_key) {
+            blocks.push((lang, vec![]));
         } else if let Some(block) = blocks.last_mut() {
-            block.push(line);
+            block.1.push(line);
         } else {
-            blocks.push(vec![line]);
+            blocks.push((syntax::plain(), vec![line]));
         }
     }
-    blocks.into_iter().map(|lines| lines.join("\n")).collect()
+    blocks.into_iter().map(|(lang, lines)| (lang, lines.join("\n"))).collect()
+}
+
+/// Nombre de archivo a partir de un título.
+pub fn file_name(title: &str) -> String {
+    let clean: String = title.chars().map(|c| if matches!(c, '/' | ':' | '\\') || c.is_control() { '-' } else { c }).collect();
+    let short: String = clean.trim().trim_start_matches('.').chars().take(60).collect();
+    format!("{}.txt", if short.trim().is_empty() { "Nota" } else { short.trim() })
 }
 
 /// Reserva un archivo que no exista, para no pisar nunca otra nota.
 pub fn create(dir: &Path) -> io::Result<String> {
+    reserve(dir, |n| format!("nota-{n}.txt"))
+}
+
+/// Carpeta con las notas cerradas, dentro de la de notas.
+pub fn closed_dir(notes: &Path) -> PathBuf {
+    notes.join("cerradas")
+}
+
+fn reserve(dir: &Path, name: impl Fn(usize) -> String) -> io::Result<String> {
     fs::create_dir_all(dir)?;
     for n in 1.. {
-        let name = format!("nota-{n}.txt");
+        let name = name(n);
         match fs::File::create_new(dir.join(&name)) {
             Ok(_) => return Ok(name),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {},
@@ -92,7 +122,7 @@ impl Note {
             Err(err) => (String::new(), Some(err.to_string())),
         };
         let blocks: Vec<Block> =
-            parse(&text).into_iter().enumerate().map(|(i, text)| Block { id: i as u64, text }).collect();
+            parse(&text).into_iter().enumerate().map(|(i, (lang, text))| Block::new(i as u64, text, lang)).collect();
         Self {
             path,
             next: blocks.len() as u64,
@@ -161,6 +191,17 @@ impl Note {
         self.reveal = Some(place);
     }
 
+    /// Texto sin las marcas internas: los bloques van separados por una línea.
+    pub fn plain(&self) -> String {
+        let blocks = self.blocks.iter().map(|b| b.text.trim_end()).filter(|t| !t.trim().is_empty());
+        blocks.collect::<Vec<_>>().join("\n\n----------\n\n") + "\n"
+    }
+
+    pub fn is_at(&self, path: &Path) -> bool {
+        let real = |p: &Path| p.canonicalize().ok();
+        self.path == path || real(&self.path).is_some_and(|p| Some(p) == real(path))
+    }
+
     pub fn is_blank(&self) -> bool {
         !self.unreadable && self.blocks.iter().all(|b| b.text.trim().is_empty())
     }
@@ -171,7 +212,7 @@ impl Note {
         if self.due.is_none() || self.unreadable {
             return;
         }
-        let text: String = self.blocks.iter().map(|b| format!("{MARK}\n{}\n", b.text)).collect();
+        let text: String = self.blocks.iter().map(|b| format!("{MARK}{}\n{}\n", b.lang.key, b.text)).collect();
         let tmp = self.path.with_extension("tmp");
         let result = fs::create_dir_all(self.path.parent().unwrap_or(Path::new(".")))
             .and_then(|()| fs::write(&tmp, text))
@@ -211,8 +252,11 @@ impl Note {
         if let Some(err) = &self.error {
             return Err(io::Error::other(err.clone()));
         }
-        let dir = self.path.parent().unwrap_or(Path::new(".")).join("cerradas");
-        let name = create(&dir)?;
+        // Con su título, para reconocerla en la carpeta.
+        let dir = closed_dir(self.path.parent().unwrap_or(Path::new(".")));
+        let title = file_name(self.title().unwrap_or(""));
+        let stem = title.trim_end_matches(".txt");
+        let name = reserve(&dir, |n| if n == 1 { title.clone() } else { format!("{stem} {n}.txt") })?;
         fs::rename(&self.path, dir.join(name))
     }
 
@@ -231,8 +275,8 @@ impl Note {
         ctx.memory_mut(|m| m.request_focus(id));
     }
 
-    fn insert(&mut self, ctx: &Context, at: usize, text: String) {
-        self.blocks.insert(at, Block { id: self.next, text });
+    fn insert(&mut self, ctx: &Context, at: usize, text: String, lang: Lang) {
+        self.blocks.insert(at, Block::new(self.next, text, lang));
         self.next += 1;
         self.go(ctx, at, false);
         self.touch(ctx);
@@ -255,15 +299,18 @@ impl Note {
             let text = &mut self.blocks[i].text;
             let byte = text.char_indices().nth(at).map_or(text.len(), |(b, _)| b);
             let rest = text.split_off(byte);
-            self.insert(ctx, i + 1, rest);
+            let lang = self.blocks[i].lang;
+            self.insert(ctx, i + 1, rest, lang);
         } else if pressed(cmd | shift, Key::Enter) {
-            self.insert(ctx, last + 1, String::new());
+            self.insert(ctx, last + 1, String::new(), syntax::plain());
         } else if pressed(alt | shift, Key::Enter) {
-            self.insert(ctx, 0, String::new());
+            self.insert(ctx, 0, String::new(), syntax::plain());
         } else if pressed(cmd, Key::Enter) {
-            self.insert(ctx, i + 1, String::new());
+            self.insert(ctx, i + 1, String::new(), syntax::plain());
         } else if pressed(alt, Key::Enter) {
-            self.insert(ctx, i, String::new());
+            self.insert(ctx, i, String::new(), syntax::plain());
+        } else if pressed(cmd, Key::L) {
+            Popup::toggle_id(ctx, syntax::menu_id(self.widget(i).with("lang")));
         } else if pressed(cmd, Key::ArrowUp) {
             self.go(ctx, i.saturating_sub(1), false);
         } else if pressed(cmd, Key::ArrowDown) {
@@ -280,6 +327,28 @@ impl Note {
                 self.touch(ctx);
             }
         }
+    }
+
+    /// Nombre del lenguaje en la esquina del bloque; con un clic se cambia.
+    fn language(&mut self, ui: &mut Ui, i: usize, block: Rect, active: bool) -> bool {
+        let lang = self.blocks[i].lang;
+        let plain = lang == syntax::plain();
+        let corner = Rect::from_min_size(block.right_top() + vec2(-LABEL + 4.0, 8.0), vec2(LABEL - 12.0, 20.0));
+        let sense = if active { Sense::click() } else { Sense::hover() };
+        let button = ui.interact(corner, self.widget(i).with("lang"), sense);
+        if !plain || i == self.current || button.hovered() {
+            let color = if button.hovered() { TEXT_MID } else { TEXT_DIM };
+            ui.painter().text(corner.right_center(), Align2::RIGHT_CENTER, lang.name, theme::ui(11.0), color);
+        }
+        let button = button.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Lenguaje del bloque (⌘L)");
+        let picked = syntax::menu(&button, lang).filter(|l| *l != lang);
+        if let Some(lang) = picked {
+            self.blocks[i].lang = lang;
+            self.current = i;
+            let id = self.widget(i);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        picked.is_some()
     }
 
     pub fn show(&mut self, ui: &mut Ui, font_size: f32, active: bool) {
@@ -318,13 +387,20 @@ impl Note {
                 let id = self.widget(i);
                 let start = ui.cursor().top();
                 let back = ui.painter().add(Shape::Noop);
-                let mut edit = TextEdit::multiline(&mut self.blocks[i].text)
+                let Block { text, lang, painter, .. } = &mut self.blocks[i];
+                let lang = *lang;
+                let mut layouter = |ui: &Ui, text: &dyn TextBuffer, wrap: f32| {
+                    let job = painter.job(text.as_str(), lang, font_size, wrap);
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                let mut edit = TextEdit::multiline(text)
+                    .layouter(&mut layouter)
                     .id(id)
                     .font(theme::mono(font_size, false, false))
                     .text_color(theme::indexed(256))
                     .lock_focus(true)
                     .interactive(active)
-                    .frame(Frame::NONE.inner_margin(Margin::symmetric(18, 10)))
+                    .frame(Frame::NONE.inner_margin(Margin { left: 18, right: LABEL as i8, top: 10, bottom: 10 }))
                     .desired_rows(1)
                     .desired_width(f32::INFINITY);
                 if count == 1 {
@@ -351,6 +427,7 @@ impl Note {
                         ui.scroll_to_rect(at.expand(12.0), None);
                     }
                 }
+                changed |= self.language(ui, i, rect, active);
                 if count > 1 && i == self.current {
                     let mut bar = rect;
                     bar.set_width(2.0);
@@ -387,11 +464,11 @@ mod tests {
     #[test]
     fn blocks_round_trip() {
         for texts in [vec![""], vec!["a"], vec!["", ""], vec!["a\n\nb\n", "", "\n", "ñ ∞∞∞text"]] {
-            let file: String = texts.iter().map(|t| format!("{MARK}\n{t}\n")).collect();
-            assert_eq!(parse(&file), texts);
+            let file: String = texts.iter().map(|t| format!("{MARK}text\n{t}\n")).collect();
+            assert_eq!(texts_of(&file), texts);
         }
-        assert_eq!(parse(""), [""]);
-        assert_eq!(parse("sin marca\n∞∞∞text\notro"), ["sin marca", "otro"]);
+        assert_eq!(texts_of(""), [""]);
+        assert_eq!(texts_of("sin marca\n∞∞∞text\notro"), ["sin marca", "otro"]);
     }
 
     #[test]
@@ -399,7 +476,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("elepe-notes-find-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("n.txt");
-        fs::write(&path, format!("{MARK}\n# Diseño\nİ ñandú: canción web\n{MARK}\nweb\notra\nCANCION\n")).unwrap();
+        fs::write(&path, format!("{MARK}text\n# Diseño\nİ ñandú: canción web\n{MARK}text\nweb\notra\nCANCION\n")).unwrap();
         let note = Note::open(path);
         let find = |words: &[&str]| -> Vec<(usize, Range<usize>, String)> {
             note.find(words).into_iter().map(|f| (f.place.block, f.place.range, f.line)).collect()
@@ -412,6 +489,42 @@ mod tests {
         assert_eq!(titles("web"), [false, false]);
         assert!(find(&["otra", "nandu"]).is_empty());
         assert!(find(&[]).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn texts_of(file: &str) -> Vec<String> {
+        parse(file).into_iter().map(|b| b.1).collect()
+    }
+
+    #[test]
+    fn keeps_languages_and_names_closed_notes() {
+        let dir = std::env::temp_dir().join(format!("elepe-notes-lang-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = "∞∞∞text\n# Plan: a/b\n∞∞∞sql\nselect 1\n∞∞∞loquesea\nfin\n";
+        for (i, expected) in ["Plan- a-b.txt", "Plan- a-b 2.txt"].iter().enumerate() {
+            let path = dir.join(format!("nota-{i}.txt"));
+            fs::write(&path, file).unwrap();
+            let mut note = Note::open(path.clone());
+            assert_eq!(note.blocks.iter().map(|b| b.lang.key).collect::<Vec<_>>(), ["text", "sql"]);
+            note.due = Some(0.0);
+            note.flush();
+            assert_eq!(fs::read_to_string(&path).unwrap(), file);
+            note.discard().unwrap();
+            assert_eq!(fs::read_to_string(closed_dir(&dir).join(expected)).unwrap(), file);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exports_plain_text() {
+        let dir = std::env::temp_dir().join(format!("elepe-notes-export-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("n.txt"), format!("{MARK}text\n# Uno\ndos\n{MARK}text\n\n{MARK}text\n  tres\n\n")).unwrap();
+        let note = Note::open(dir.join("n.txt"));
+        assert_eq!(note.plain(), "# Uno\ndos\n\n----------\n\n  tres\n");
+        assert!(note.is_at(&dir.join("n.txt")) && !note.is_at(&dir.join("otra.txt")));
+        assert_eq!(file_name("Reunión 3/4: plan"), "Reunión 3-4- plan.txt");
+        assert_eq!((file_name(" .. "), file_name("")), ("Nota.txt".into(), "Nota.txt".into()));
         fs::remove_dir_all(dir).unwrap();
     }
 

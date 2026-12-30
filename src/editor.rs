@@ -3,13 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use eframe::egui::text::LayoutJob;
 use eframe::egui::{
     Align, Align2, CentralPanel, Event, Frame, Id, Key, Layout, Margin, Modal, Modifiers, Panel, RichText,
     ScrollArea, TextBuffer, TextEdit, Ui, ViewportCommand, pos2, vec2,
 };
 
 use crate::model::{folder_name, short_path};
+use crate::syntax::{self, Lang, Painter};
 use crate::theme::{self, CHROME, SURFACE, TEXT_DIM, TEXT_MID};
 
 const MAX_BYTES: u64 = 2_000_000;
@@ -27,6 +27,8 @@ pub struct Editor {
     text: String,
     /// Contenido conocido en disco.
     saved: String,
+    lang: Lang,
+    painter: Painter,
     error: Option<String>,
     ask: Option<Ask>,
     closing: bool,
@@ -48,6 +50,8 @@ impl Editor {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            lang: syntax::detect(path, &text),
+            painter: Painter::default(),
             saved: text.clone(),
             text,
             error: None,
@@ -155,6 +159,12 @@ impl Editor {
                         None => RichText::new("Guardado").color(TEXT_DIM),
                     };
                     ui.label(state.font(theme::ui(11.0)));
+                    ui.add_space(8.0);
+                    let name = RichText::new(self.lang.name).font(theme::ui(11.0)).color(TEXT_MID);
+                    let button = ui.add(eframe::egui::Button::new(name).frame(false)).on_hover_text("Cambiar lenguaje");
+                    if let Some(lang) = syntax::menu(&button, self.lang) {
+                        self.lang = lang;
+                    }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         let path = RichText::new(short_path(&self.path)).font(theme::ui(11.0)).color(TEXT_DIM);
                         ui.add(eframe::egui::Label::new(path).truncate());
@@ -172,14 +182,10 @@ impl Editor {
         let gutter = digit * (lines.to_string().len().max(3) as f32 + 2.0);
         let view = ui.available_size();
         let id = Id::new(("editor", &self.path));
+        let (painter, lang) = (&mut self.painter, self.lang);
         let mut layouter = |ui: &Ui, text: &dyn TextBuffer, _wrap: f32| {
             // Sin ajuste de línea: cada fila es una línea del archivo.
-            let job = LayoutJob::simple(
-                text.as_str().to_owned(),
-                theme::mono(font_size, false, false),
-                theme::indexed(256),
-                f32::INFINITY,
-            );
+            let job = painter.job(text.as_str(), lang, font_size, f32::INFINITY);
             ui.fonts_mut(|f| f.layout_job(job))
         };
         ScrollArea::both().auto_shrink(false).show(ui, |ui| {
