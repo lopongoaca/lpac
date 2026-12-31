@@ -30,6 +30,8 @@ pub struct View {
     focused: bool,
     /// Imagen en la que se hizo clic, para verla en grande.
     pub zoom: Option<Arc<Image>>,
+    /// Imagen copiada que espera a pegarse, en PNG.
+    pub paste: Option<Vec<u8>>,
 }
 
 struct Metrics {
@@ -73,6 +75,18 @@ pub fn show(ui: &mut Ui, terminal: &mut Terminal, view: &mut View, font_size: f3
         let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
         ui.memory_mut(|mem| mem.set_focus_lock_filter(response.id, filter));
         keyboard(ui, terminal, view);
+    }
+    // Por ssh la ruta no existiría al otro lado.
+    #[cfg(target_os = "macos")]
+    if let Some(png) = view.paste.take().filter(|_| typing && !terminal.is_remote()) {
+        match crate::clipboard::save(&png, &std::env::temp_dir()) {
+            Ok(path) => {
+                let mode = *terminal.term.lock().mode();
+                terminal.term.lock().scroll_display(Scroll::Bottom);
+                terminal.write(keys::paste(&path.to_string_lossy(), mode));
+            },
+            Err(err) => eprintln!("no se pudo pegar la imagen: {err}"),
+        }
     }
     if focused != view.focused {
         view.focused = focused;

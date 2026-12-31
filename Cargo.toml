@@ -1,6 +1,6 @@
 [package]
 name = "lpac"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Lightweight macOS terminal with sessions, notes and AI agent awareness"
 license = "MIT"
@@ -24,8 +24,8 @@ winit = { version = "0.30.13", default-features = false }
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSUserDefaults", "NSDictionary", "NSString", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSEvent", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSWindow", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSData", "NSError", "NSUserDefaults", "NSDictionary", "NSString", "NSValue"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 
 [profile.release]

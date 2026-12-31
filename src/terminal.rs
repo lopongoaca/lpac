@@ -42,6 +42,8 @@ pub enum Notice {
     Open,
     /// «Salir» en el menú de la app; no depende de la consola.
     Quit,
+    /// ⌘V con una imagen copiada, en PNG.
+    Picture(Vec<u8>),
     /// «Notas cerradas» en el mismo menú.
     ClosedNotes,
     /// «Atajos de teclado» en el mismo menú.

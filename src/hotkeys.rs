@@ -30,6 +30,7 @@ const LEFT: [Section; 2] = [
             ("⌘1 … 9", "Ir a una"),
             ("⌃Tab  ⌥⌘← →", "Siguiente / anterior"),
             ("⌘R", "Renombrar"),
+            ("⌘V", "Pegar texto o una imagen copiada"),
             ("⌘K", "Limpiar"),
             ("⌘W", "Cerrar"),
             ("⇧Enter", "Salto de línea en Claude Code"),

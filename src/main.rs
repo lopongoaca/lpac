@@ -1,6 +1,8 @@
 mod agent;
 mod app;
 mod ask;
+#[cfg(target_os = "macos")]
+mod clipboard;
 mod editor;
 mod files;
 mod glyphs;

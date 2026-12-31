@@ -53,6 +53,7 @@ The terminal uses JetBrains Mono if it is installed, and Menlo if not.
 - Split a tab into panes, side by side or stacked, to see several consoles or notes at once. Drag the line between them to resize, or double-click it to even them out. Panes come back when you reopen the app.
 - ⌃Q jumps back to the previous session, and ⌃1…9 goes straight to one.
 - Images you attach in Claude Code show up right in the console. Click one to see it large; Esc or another click closes it.
+- ⌘V also pastes a copied image, such as a screenshot. lpac saves it as a temporary PNG and types its path, which Claude Code turns into an attachment. Local consoles only.
 - When you reopen the app, your sessions and folders come back. Claude Code (in the same conversation), lazygit, vim, `pnpm dev` and similar programs restart. Any other command is typed at the prompt but **not run**, so a deploy never repeats itself.
 - Commands that start with a space are not recorded.
 
@@ -110,6 +111,7 @@ The full list is in the app menu, under *lpac → Atajos de teclado*.
 | ⌘S | Export the note as `.txt`, or save the open file |
 | ⌘+ ⌘- ⌘0 | Font size |
 | ⌘K | Clear |
+| ⌘V | Paste text or a copied image |
 | ⇧Enter | New line without sending (Claude Code) |
 
 In notes:
@@ -144,6 +146,7 @@ cargo test             # runs the whole app without a window, using real shells
 - `terminal.rs`: PTY and emulation with `alacritty_terminal`, one thread per console.
 - `view.rs`, `glyphs.rs`, `keys.rs`: grid drawing, keyboard, mouse and selection.
 - `app.rs`: sidebar, tabs, shortcuts and dialogs (egui + OpenGL).
+- `clipboard.rs`: ⌘V with a copied image.
 - `images.rs`: images in the console (Kitty graphics protocol).
 - `split.rs`: panes inside a tab.
 - `files.rs`, `editor.rs`, `palette.rs`: file explorer, editor windows and search.

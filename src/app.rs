@@ -217,6 +217,8 @@ pub struct App {
     notifier: Option<Notifier>,
     #[cfg(target_os = "macos")]
     _menu: Option<crate::menu::Menu>,
+    #[cfg(target_os = "macos")]
+    _pictures: Option<crate::clipboard::Watch>,
     /// Agentes que estaban trabajando, y cuándo dar por cierto que pararon.
     working: HashMap<Id, Option<f64>>,
     /// Pestañas con una notificación a la vista.
@@ -258,6 +260,14 @@ impl App {
             let (choices, repaint) = (notices.0.clone(), ctx.clone());
             crate::menu::install(move |choice| {
                 let _ = choices.send((0, choice));
+                repaint.request_repaint();
+            })
+        };
+        #[cfg(target_os = "macos")]
+        let pictures = {
+            let (copied, repaint) = (notices.0.clone(), ctx.clone());
+            crate::clipboard::watch(move |png| {
+                let _ = copied.send((0, Notice::Picture(png)));
                 repaint.request_repaint();
             })
         };
@@ -314,6 +324,8 @@ impl App {
             notifier,
             #[cfg(target_os = "macos")]
             _menu: menu,
+            #[cfg(target_os = "macos")]
+            _pictures: pictures,
             working: HashMap::new(),
             notified: HashSet::new(),
             #[cfg(test)]
@@ -461,6 +473,11 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                     self.hotkeys = true;
+                },
+                Notice::Picture(png) => {
+                    if let Some(console) = self.current_tab().and_then(|t| self.consoles.get_mut(&t)) {
+                        console.view.paste = Some(png);
+                    }
                 },
                 Notice::ClosedNotes => self.apply(Action::ClosedNotes, ctx),
                 Notice::Exit => {
@@ -2768,6 +2785,30 @@ mod tests {
         r.wait("cat", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 1);
         r.key(Key::C, Modifiers::CTRL);
         r.wait("ctrl-c", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 0);
+    }
+
+    #[test]
+    fn copied_pictures_are_pasted_as_a_path() {
+        let mut r = Rig::new("picture");
+        r.ready();
+        r.text("echo [");
+        r.app.notices.0.send((0, Notice::Picture(b"png de prueba".to_vec()))).unwrap();
+        r.frame(vec![]);
+        r.text("] | tr -d '\\n' | wc -l; cat ");
+        // Con un cuadro abierto no se escribe nada en la consola, ni al cerrarlo.
+        r.key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT);
+        r.frame(vec![]);
+        r.app.notices.0.send((0, Notice::Picture(b"otra".to_vec()))).unwrap();
+        r.frame(vec![]);
+        r.key(Key::Escape, Modifiers::NONE);
+        r.frame(vec![]);
+        r.frame(vec![]);
+        r.wait("ruta", |r| r.screen().replace('\n', "").contains("; cat"));
+        let line = r.screen().replace('\n', "");
+        assert_eq!(line.matches("lpac-imagen-").count(), 1, "{line}");
+        let path = line.split_once("echo [").unwrap().1.split_once(".png]").unwrap().0.to_owned() + ".png";
+        assert_eq!(std::fs::read(&path).unwrap(), b"png de prueba");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
