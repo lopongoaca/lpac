@@ -48,6 +48,18 @@ define_class!(
     }
 );
 
+/// Las pestañas están en la franja del título, y macOS movería la ventana al
+/// arrastrarlas. Solo se impide sobre ellas: sin esto tampoco funcionarían los
+/// mosaicos ni pasar la ventana a otro escritorio.
+pub fn hold_window(hold: bool) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if let Some(window) = NSApplication::sharedApplication(mtm).mainWindow()
+        && window.isMovable() == hold
+    {
+        window.setMovable(!hold);
+    }
+}
+
 /// Lo mantiene vivo quien lo recibe: el menú no retiene su destino.
 pub struct Menu {
     _target: Retained<Target>,

@@ -1883,6 +1883,11 @@ impl App {
         let top = bar.top() + 5.0;
         let dragging = matches!(egui::DragAndDrop::payload::<Item>(ui.ctx()).as_deref(), Some(Item::Tab(_)));
         let current = session.tabs.get(session.active).map(|t| t.id);
+        #[cfg(target_os = "macos")]
+        {
+            let tabs = Rect::from_min_max(pos2(x, top), pos2(x + width * units.len() as f32, bar.bottom()));
+            crate::menu::hold_window(dragging || ui.rect_contains_pointer(tabs));
+        }
         for (i, unit) in units.iter().enumerate() {
             let (first, name) = (unit[0], self.namesake(unit[0]));
             let split = session.split_of(first);
@@ -2785,6 +2790,22 @@ mod tests {
         r.wait("cat", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 1);
         r.key(Key::C, Modifiers::CTRL);
         r.wait("ctrl-c", |r| r.app.busy(&r.app.session_tabs(r.app.state.active.unwrap())) == 0);
+    }
+
+    #[test]
+    fn tabs_are_reordered_by_dragging() {
+        let mut r = Rig::new("tab-drag");
+        r.key(Key::T, Modifiers::COMMAND);
+        r.key(Key::T, Modifiers::COMMAND);
+        r.frame(vec![]);
+        let order = |r: &Rig| r.app.state.current().unwrap().tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        let ids = order(&r);
+        assert_eq!(ids.len(), 3);
+        let tab = |n: f32| pos2(190.0 + 10.0 + 150.0 * n, BAR / 2.0 + 3.0);
+        r.drag(tab(0.4), tab(2.8));
+        assert_eq!(order(&r), [ids[1], ids[2], ids[0]]);
+        r.drag(tab(2.4), tab(0.2));
+        assert_eq!(order(&r), ids);
     }
 
     #[test]
